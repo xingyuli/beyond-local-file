@@ -28,6 +28,9 @@ def run_catch_up(
 ) -> BaselineTrees:
     """Apply fresh or update catch-up and return LiveSync's baseline trees.
 
+    Fresh catch-up makes every target match the managed project, and adopts an
+    item that only target replicas have (hub lacks it) into the managed project.
+
     Args:
         projects: Committed mappings to catch up.
         config_dir: Set run directory (unused by copy; kept for call-site compatibility).
@@ -55,13 +58,15 @@ def catch_up_live(
     on_progress: ProgressFn | None = None,
     on_line: LineFn | None = None,
 ) -> BaselineTrees:
-    """Install fresh targets from the hub, and tick when a baseline existed.
+    """Seed fresh targets from the hub, adopt target-only items, and tick when a baseline existed.
 
     Args:
         live: Observer whose mappings and last-seen to use.
-        started_with_baseline: False for fresh catch-up (seed only). True for
-            update catch-up: recorded replicas tick, then each new target is
-            installed from that hub result.
+        started_with_baseline: False for fresh catch-up: each item the hub has
+            is seeded onto the targets, then each item only target replicas have
+            is adopted (hub copy, then fan-out). True for update catch-up:
+            recorded replicas tick (which adopts target-only items as creates),
+            then each new target is installed from that hub result.
         on_progress: Optional callback of ``(unit_index, unit_count, item_name)``.
         on_line: Optional shell-screen line, one per worker-unit transition.
 
@@ -72,7 +77,7 @@ def catch_up_live(
     units = [
         unit
         for unit in translate_config_to_mapping_units(live.projects)
-        if item_names(unit.managed_project_path, unit.subpaths)
+        if item_names(unit.managed_project_path, unit.subpaths, unit.mapping_targets)
     ]
     _announce_waiting(units, on_line)
     if started_with_baseline:
@@ -96,6 +101,7 @@ def catch_up_live(
     else:
         print("catch-up: fresh", flush=True)
         _seed_unrecorded(live, units, on_progress, on_line, started_with_baseline=False)
+        _adopt_target_only(live, units)
     return normalize_baseline(live.baseline)
 
 
@@ -116,7 +122,7 @@ def record_baseline(
     stats = ScanStats()
     with log_duration("baseline: record") as fields:
         for unit in translate_config_to_mapping_units(projects):
-            names = item_names(unit.managed_project_path, unit.subpaths)
+            names = item_names(unit.managed_project_path, unit.subpaths, unit.mapping_targets)
             if not names:
                 continue
             _merge_tree(trees, unit.managed_project_path, scan_items(unit.managed_project_path, names, stats))
@@ -149,7 +155,7 @@ def record_item_baseline(
         seen_hubs: set[str] = set()
         seen_targets: set[str] = set()
         for unit in translate_config_to_mapping_units(projects):
-            if item_name not in item_names(unit.managed_project_path, unit.subpaths):
+            if item_name not in item_names(unit.managed_project_path, unit.subpaths, unit.mapping_targets):
                 continue
             hub_key = str(unit.managed_project_path)
             if hub_key not in seen_hubs:
@@ -268,7 +274,7 @@ def _recorded_fresh_items(
     recorded: dict[tuple[str, str], dict[str, PathState]] = {}
     for unit in fresh:
         slot = live.baseline.get(str(unit.managed_project_path), {})
-        for name in item_names(unit.managed_project_path, unit.subpaths):
+        for name in item_names(unit.managed_project_path, unit.subpaths, unit.mapping_targets):
             recorded[(str(unit.target_project_path), name)] = {
                 rel: state for rel, state in slot.items() if rel_in_items(rel, [name])
             }
@@ -282,7 +288,7 @@ def _install_fresh(
 ) -> None:
     """Install each fresh target from the hub after the catch-up tick."""
     for unit in fresh:
-        for name in item_names(unit.managed_project_path, unit.subpaths):
+        for name in item_names(unit.managed_project_path, unit.subpaths, unit.mapping_targets):
             live.install_fresh_item(
                 unit.target_project_path,
                 name,
@@ -323,7 +329,7 @@ def _seed_unrecorded(
             continue
         replica_key = str(unit.target_project_path)
         replica_tree = live.baseline.get(replica_key, {})
-        names = item_names(unit.managed_project_path, unit.subpaths)
+        names = item_names(unit.managed_project_path, unit.subpaths, unit.mapping_targets)
         _emit_unit_items(unit, names, index, total, emit)
         for name in names:
             if _item_recorded(replica_tree, name):
@@ -337,6 +343,38 @@ def _seed_unrecorded(
             replica_tree = live.baseline.get(replica_key, {})
         if not started_with_baseline:
             _mark_unit_done(units, index, on_line)
+
+
+def _adopt_target_only(live: LiveSync, units: list[MappingUnit]) -> None:
+    """Adopt each declared item that exists on a target replica and not on the hub.
+
+    The seed pass skips these (the hub has no path to copy). Adopting them
+    is a create observed on that target: the hub gets the bytes, the other
+    targets of the mapping receive them, and the baseline records every row.
+    Items the hub has are not touched here.
+
+    Args:
+        live: Observer whose baseline decides what is still unrecorded.
+        units: Mapping units of this fresh catch-up.
+    """
+    found: list[tuple[Path, str]] = []
+    for unit in units:
+        if not unit.managed_project_path.exists() or not unit.target_project_path.exists():
+            continue
+        replica_tree = live.baseline.get(str(unit.target_project_path), {})
+        for name in item_names(unit.managed_project_path, unit.subpaths, unit.mapping_targets):
+            if _item_recorded(replica_tree, name) or _path_present(unit.managed_project_path / name):
+                continue
+            if _path_present(unit.target_project_path / name):
+                found.append((unit.target_project_path, name))
+    for replica, name in found:
+        print(f"catch-up: adopting {name} from {replica}", flush=True)
+    if found:
+        live.adopt_replica_items(found)
+
+
+def _path_present(path: Path) -> bool:
+    return path.exists() or path.is_symlink()
 
 
 def _item_recorded(tree: dict[str, PathState], item_name: str) -> bool:

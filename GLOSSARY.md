@@ -105,7 +105,7 @@ The last recorded hashes and presence for each path on a managed project and its
 _Avoid_: Checkpoint, watermark, sync-state
 
 **Fresh catch-up**:
-Daemon start with no baseline in the set run directory: named install jobs make every projection match the managed project. A target replica that already has different bytes is held, then overwritten. IPC is already up (phase ``catch-up``); live observation begins at phase ``ready``.
+Daemon start with no baseline in the set run directory: named install jobs make every projection match the managed project. A target replica that already has different bytes is held, then overwritten. An item that exists only on a target replica, declared or yielded by an item pattern, is adopted into the managed project and fanned out, as live observation and update catch-up do. IPC is already up (phase ``catch-up``); live observation begins at phase ``ready``.
 _Avoid_: Reset, initial sync, first sync
 
 **Update catch-up**:
@@ -113,7 +113,7 @@ Daemon start (or reload) with a baseline: idle observe against that baseline que
 _Avoid_: Resync, full sync, recover
 
 **Reload**:
-Classify external mapping edits by diffing the configuration set's mapping files against the mapping snapshot, then commit. Removals are confirmed as one plan, coarsest first (project-remove, then target-remove, then item-remove, with inner diffs subsumed); adds apply automatically after. `daemon start` classifies in the foreground when the files differ from the snapshot, then catch-up's (IPC is already up) until phase ``ready``; `daemon reload` runs it when the daemon is already ``ready``. Decline (or no TTY when removals exist) commits nothing. The daemon does not watch mapping files. Internal mapping edits do not go through reload. Target-add catch-up on that commit is ADR 0036.
+Classify external mapping edits by diffing the configuration set's mapping files against the mapping snapshot, then commit. Removals are confirmed as one plan, coarsest first (project-remove, then target-remove, then item-remove, with inner diffs subsumed); adds apply automatically after. `daemon start` classifies in the foreground when the files differ from the snapshot, then catch-up's (IPC is already up) until phase ``ready``; `daemon reload` runs it when the daemon is already ``ready``. Item changes are diffs of item sets, not of entry strings: replacing literals with an item pattern that yields the same items changes nothing, and an item removed while the daemon was down is still listed. A plan row for an item an item pattern yielded names that pattern. An item pattern that matches no item prints a WARNING and never fails start or reload. Decline (or no TTY when removals exist) commits nothing. The daemon does not watch mapping files. Internal mapping edits do not go through reload. Target-add catch-up on that commit is ADR 0036.
 _Avoid_: Hot reload, config watch, live config
 
 **Path change**:
@@ -181,15 +181,23 @@ A typed unit of work on mappings: item-add, item-remove, target-add, target-remo
 _Avoid_: Config diff, reload delta
 
 **Subpath**:
-An item declared explicitly in a mapping for selective projection. When no subpaths are declared, all top-level items in the managed project are projected.
+An entry in a mapping for selective projection: either an explicit item or an **item pattern**. When no subpaths are declared, all top-level items in the managed project are projected.
 _Avoid_: Filter, include, path entry
+
+**Item pattern**:
+A subpath entry that contains ``*``. The daemon keeps the declared pattern and expands it against the present entries of the managed project and of every target of its mapping, at start, at reload, and on every idle observe tick, so a matching path that appears later is observed without a reload. The pattern is not an item: it is never projected and never recorded in the baseline. An item it yielded stays an item until its delete has been applied. A request to adopt a path the pattern covers is rejected, since the daemon already does. ``*`` stands for one or more characters of any kind, including ``.``, inside one path segment. A segment that is only ``*`` is any one segment, and it is never the last segment (``docs/*`` is rejected: ``docs`` already covers it). Depth is fixed: the pattern and a path it matches have the same number of segments. ``**`` is not allowed.
+_Avoid_: Glob, wildcard path, regex, recursive pattern
+
+**Pattern matches**:
+The items each item pattern last matched, kept per managed project in ``pattern-matches.yml`` in the set run directory. It is a derived index: the baseline rows and the disks win when they disagree. A reload that removes or narrows a pattern lists its removals from it.
+_Avoid_: Pattern map, pattern index, pattern snapshot
 
 **Sync status**:
 Whether a managed item and its projection match **right now** (live hashes). Match is in-sync. Mismatch is labeled from the baseline when one exists (managed-changed, target-changed, both-changed). There is no ``sync-state.yml`` and no manually-synced book from ``link sync``.
 _Avoid_: Diff, state, status, sync-state
 
 **Item discovery**:
-The names a mapping contributes: the declared subpaths of a selective mapping (on the hub or still missing), or the present top-level entries of the managed project for sync-all. Distinct from mapping expansion.
+The names a mapping contributes: the explicit subpaths of a selective mapping (on the hub or still missing), the entries each item pattern expands to, or the present top-level entries of the managed project for sync-all. Distinct from mapping expansion.
 _Avoid_: File scanning, directory walk, item loading
 
 **Mapping expansion**:
@@ -209,7 +217,7 @@ Delete the hub copy and every projection, including the requesting target's file
 _Avoid_: unlink, unmap
 
 **Git exclude**:
-An entry in a target project's `.git/info/exclude` that prevents Git from tracking a projected item. The tool maintains these entries automatically alongside projections.
+An entry in a target project's `.git/info/exclude` that prevents Git from tracking a projected item. The tool maintains these entries automatically alongside projections. An item an item pattern yields gets its own entry on every target when it is first observed, and loses it when its removal is observed.
 _Avoid_: Gitignore entry, ignore rule
 
 **Contribution source**:
@@ -217,7 +225,7 @@ The managed project that owns an item on a target. Derived at runtime from commi
 _Avoid_: Overlay owner, source index, persisted owner
 
 **Item overlap**:
-Two items on the same target whose names are equal or one is a path prefix of the other (``local-file`` and ``local-file/devops/k8s.md``). Illegal across managed projects and within one project's subpaths. Start and reload fail and name both projects and both paths. Distinct siblings on one target (``.vscode`` and ``.kiro/hooks``) are allowed.
+Two items on the same target whose names are equal or one is a path prefix of the other (``local-file`` and ``local-file/devops/k8s.md``). Illegal across managed projects and within one project's subpaths. Start and reload fail and name both projects and both paths. Distinct siblings on one target (``.vscode`` and ``.kiro/hooks``) are allowed. Entries that are or contain an item pattern overlap when some path could match both (``*/adr`` and ``uc-*/adr``, or ``module-*`` and ``module-uc/docs/adr``); this is decided on the entries, whatever the hub holds, and only among entries that feed the same target.
 _Avoid_: Collision, conflict, duplicate mapping
 
 ## Runtime

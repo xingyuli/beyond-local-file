@@ -6,6 +6,8 @@ The first JSON-only command sets a precedent, so the output describes itself. `b
 
 PATH is the directory to look at, defaulting to the current directory. The target is the nearest ancestor-or-self that is a target project, and `is_target_root` says whether PATH itself is that target. The daemon answers from the mappings its worker units hold in memory, never from a mapping file (0014), so it reports what is actually projected, and an unreloaded mapping edit is not reported. Like the other shells, a request during catch-up waits until the daemon is ready (0019).
 
+Amended by 0040: the answer gains an `item_patterns` array per managed project, each `{pattern, hub_pattern}`. `items` still lists explicit entries only (literals and sync-all names), not the items a pattern yields. The change is additive and `schema_version` stays 1.
+
 ## Status
 
 accepted

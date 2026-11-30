@@ -496,6 +496,42 @@ def test_state_hub_now_and_pending_replicas_exclude_same_as_hub(
     assert "source" not in body.lower()
 
 
+def test_path_under_a_pattern_match_belongs_to_its_mapping_in_the_resolve_state(
+    tmp_path: Path,
+    isolated_home: dict[str, str],
+) -> None:
+    """A rel under an item pattern match lists that mapping's targets and not another mapping's."""
+    managed = tmp_path / "proj"
+    target_a = tmp_path / "target-a"
+    target_b = tmp_path / "target-b"
+    target_c = tmp_path / "target-c"
+    for directory in (managed, target_a, target_b, target_c):
+        directory.mkdir()
+    rel = "module-uc/docs/adr/0001.md"
+    (managed / "module-uc" / "docs" / "adr").mkdir(parents=True)
+    (managed / rel).write_text("v0")
+    (managed / "other.txt").write_text("other")
+    config_path = tmp_path / "config.yml"
+    config_path.write_text(
+        f'proj:\n  - target: [{target_a}, {target_b}]\n    subpath:\n      - "module-*/docs/adr"\n'
+        f"  - target: {target_c}\n    subpath:\n      - other.txt\n"
+    )
+    live = _live_sync(config_path)
+    (target_a / rel).write_text("from-a")
+    (target_b / rel).write_text("from-b")
+    live.tick()
+    _persist(config_path, live)
+    with _ready_resolve_ui(config_path, isolated_home):
+        status, body = _get(_resolve_url(config_path, project="proj", path=rel))
+    assert status == HTTPStatus.OK
+    state = _resolve_state(body)
+    assert {replica["path"] for replica in state["replicas"]} == {
+        target_a.resolve().as_posix(),
+        target_b.resolve().as_posix(),
+    }
+    assert _replica_by_path(state, target_b.resolve())["clause"] != ""
+
+
 def test_reason_clause_is_carried_per_replica(
     tmp_path: Path,
     isolated_home: dict[str, str],

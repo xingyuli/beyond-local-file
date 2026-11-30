@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import click
@@ -11,14 +11,19 @@ import click
 from beyond_local_file.configuration_set import ConfigurationSet
 from beyond_local_file.contribution import echo_item_path_overlaps, find_item_path_overlaps
 from beyond_local_file.discovery import item_names, rel_in_items
+from beyond_local_file.item_expansion import expand_pattern
+from beyond_local_file.item_pattern import is_item_pattern, item_of, patterns_in
+from beyond_local_file.item_pattern import matches as pattern_matches
 from beyond_local_file.model.config import ConfigProject
 from beyond_local_file.operations.result import ReloadResult
 
 from .catchup import run_catch_up
 from .live import LiveSync
+from .pattern_matches import PatternMatches, load_pattern_matches
 from .store import (
     BaselineTrees,
     drop_removed_baseline_projects,
+    is_present,
     load_baseline,
     load_snapshot,
     mappings_equal,
@@ -37,6 +42,7 @@ class MappingChange:
     project: str
     target: Path | None = None
     item: str | None = None
+    pattern: str | None = None
 
 
 @dataclass(frozen=True)
@@ -48,9 +54,61 @@ class MappingDiff:
 
 
 @dataclass(frozen=True)
+class RecordedItems:
+    """Pattern-yielded items the daemon recorded, beyond what the disks show now.
+
+    Both sources are hints that name an item deleted while the daemon was down:
+    the pattern-matches index, and present baseline rows that match a pattern.
+
+    Attributes:
+        pattern_matches: Managed project name to pattern text to the item names
+            the pattern last matched. Empty when no index was loaded.
+        baseline: Baseline trees keyed by replica root, or ``None`` when none
+            was loaded.
+    """
+
+    pattern_matches: PatternMatches = field(default_factory=dict)
+    baseline: BaselineTrees | None = None
+
+    def items(self, managed: str, entries: Subpaths, target: Path) -> frozenset[str]:
+        """Return the items the item patterns in *entries* were recorded to yield.
+
+        Args:
+            managed: Managed project name.
+            entries: Declared entries of the mapping on *target*, or None for sync-all.
+            target: Target directory whose baseline rows are consulted.
+
+        Returns:
+            Recorded item names; empty when *entries* declares no item pattern.
+        """
+        found: set[str] = set()
+        rows = self._present_rows(target)
+        for pattern in sorted(patterns_in(entries or ())):
+            found.update(self.pattern_matches.get(managed, {}).get(pattern, ()))
+            found.update(name for rel in rows if (name := item_of(pattern, rel)) is not None)
+        return frozenset(found)
+
+    def _present_rows(self, target: Path) -> list[str]:
+        trees = (self.baseline or {}).get(str(target), {})
+        return [rel for rel, state in trees.items() if is_present(state)]
+
+
+@dataclass(frozen=True)
 class _ProjectIndex:
+    managed: str
     hub: Path
     targets: dict[Path, Subpaths]
+    peers: dict[Path, tuple[Path, ...]]
+
+
+@dataclass(frozen=True)
+class _Scope:
+    """Where one target's items are expanded: its hub and the targets that share a mapping with it."""
+
+    managed: str
+    hub: Path
+    target: Path
+    replicas: tuple[Path, ...]
 
 
 def stdin_is_tty() -> bool:
@@ -65,20 +123,33 @@ def stdin_is_tty() -> bool:
         return False
 
 
-def classify(old: dict[str, ConfigProject], new: dict[str, ConfigProject]) -> MappingDiff:
+def classify(
+    old: dict[str, ConfigProject],
+    new: dict[str, ConfigProject],
+    recorded: RecordedItems | None = None,
+) -> MappingDiff:
     """Diff committed mappings against the config file.
 
     Removals are ordered project-remove, target-remove, item-remove, with
     inner diffs dropped when a coarser removal already implies them. Adds
     are ordered project-add, target-add, item-add the same way.
 
+    Item changes are the difference between item sets, not between entry
+    strings. The old items are the old entries expanded against the disks,
+    plus the *recorded* items of the old item patterns. The new items are the
+    new entries expanded against the disks, plus every old item a new entry
+    still covers. An item-remove that an old item pattern yielded names it.
+
     Args:
         old: Mapping snapshot.
         new: Config file projects.
+        recorded: Items the daemon recorded for the old item patterns, so an
+            item deleted while the daemon was down is still listed.
 
     Returns:
         Classified removals and additions.
     """
+    recorded = recorded or RecordedItems()
     old_index = _index_projects(old)
     new_index = _index_projects(new)
     removals: list[MappingChange] = []
@@ -96,12 +167,12 @@ def classify(old: dict[str, ConfigProject], new: dict[str, ConfigProject]) -> Ma
             removals.append(MappingChange("target-remove", name, target))
         for target in sorted(set(new_targets) - set(old_targets), key=str):
             additions.append(MappingChange("target-add", name, target))
-        hub = new_index[name].hub
-        old_hub = old_index[name].hub
         for target in sorted(set(old_targets) & set(new_targets), key=str):
-            for item in _item_removes(old_targets[target], new_targets[target], old_hub):
-                removals.append(MappingChange("item-remove", name, target, item))
-            for item in _item_adds(old_targets[target], new_targets[target], hub):
+            old_entries, new_entries = old_targets[target], new_targets[target]
+            old_scope = _scope(old_index[name], target)
+            for item in _item_removes(old_entries, new_entries, old_scope, recorded):
+                removals.append(MappingChange("item-remove", name, target, item, _supplying_entry(old_entries, item)))
+            for item in _item_adds(old_entries, new_entries, _scope(new_index[name], target), recorded):
                 additions.append(MappingChange("item-add", name, target, item))
 
     return MappingDiff(tuple(removals), tuple(additions))
@@ -123,7 +194,8 @@ def format_removal_plan(removals: tuple[MappingChange, ...]) -> str:
         elif change.kind == "target-remove":
             lines.append(f"  target-remove: {change.project} -> {change.target}")
         elif change.kind == "item-remove":
-            lines.append(f"  item-remove: {change.project} -> {change.target} : {change.item}")
+            label = "" if change.pattern is None else f" (pattern '{change.pattern}')"
+            lines.append(f"  item-remove: {change.project} -> {change.target} : {change.item}{label}")
     return "\n".join(lines)
 
 
@@ -146,9 +218,10 @@ def prepare_ingest(
     file_projects, snapshot_projects = _load_file_and_snapshot(config_path)
     if echo_item_path_overlaps(file_projects):
         return 1, None, None, None
+    echo_empty_item_patterns(file_projects)
     if snapshot_projects is None or mappings_equal(file_projects, snapshot_projects):
         return 0, file_projects, snapshot_projects, None
-    diff = classify(snapshot_projects, file_projects)
+    diff = classify(snapshot_projects, file_projects, load_recorded_items(config_path, snapshot_projects))
     missing = missing_hub_item_adds(file_projects, diff)
     if missing:
         for path in missing:
@@ -246,7 +319,7 @@ def prepare_reload(config_path: Path, *, confirmed: bool) -> ReloadResult:
         return ReloadResult(1, (), "overlap", overlaps, ())
     if mappings_equal(file_projects, snapshot_projects):
         return ReloadResult(0, (), None, (), ())
-    diff = classify(snapshot_projects, file_projects)
+    diff = classify(snapshot_projects, file_projects, load_recorded_items(config_path, snapshot_projects))
     missing = missing_hub_item_adds(file_projects, diff)
     if missing:
         return ReloadResult(1, (), "missing_hub", (), tuple(path.as_posix() for path in missing))
@@ -286,6 +359,9 @@ def commit_reload(config_path: Path, *, confirmed: bool) -> ReloadResult:
 def missing_hub_item_adds(new: dict[str, ConfigProject], diff: MappingDiff) -> list[Path]:
     """Return hub paths for item-adds that do not exist on disk.
 
+    Only a literal entry must exist on the hub. An item a pattern yields may
+    exist on a target alone, because catch-up adopts it.
+
     Args:
         new: Config file projects.
         diff: Classified mapping changes.
@@ -296,7 +372,10 @@ def missing_hub_item_adds(new: dict[str, ConfigProject], diff: MappingDiff) -> l
     index = _index_projects(new)
     missing: list[Path] = []
     for change in diff.additions:
-        if change.kind != "item-add" or change.item is None:
+        if change.kind != "item-add" or change.item is None or change.target is None:
+            continue
+        entries = index[change.project].targets[change.target]
+        if entries is not None and change.item not in entries:
             continue
         path = index[change.project].hub / change.item
         if not path.exists() and not path.is_symlink():
@@ -358,11 +437,12 @@ def apply_removals(old: dict[str, ConfigProject], removals: tuple[MappingChange,
         project = index[change.project]
         if change.kind == "project-remove":
             for target, subpaths in project.targets.items():
-                for name in _projected_item_names(project.hub, subpaths):
+                for name in _projected_item_names(project.hub, subpaths, project.peers[target]):
                     live.drop_replica(target, name)
         elif change.kind == "target-remove" and change.target is not None:
-            for name in _projected_item_names(project.hub, project.targets[change.target]):
-                live.drop_replica(change.target, name)
+            target = change.target
+            for name in _projected_item_names(project.hub, project.targets[target], project.peers[target]):
+                live.drop_replica(target, name)
         elif change.kind == "item-remove" and change.target is not None and change.item is not None:
             live.drop_replica(change.target, change.item)
 
@@ -395,14 +475,59 @@ def _load_file_and_snapshot(
     return ConfigurationSet(config_path).projects(), load_snapshot(config_path)
 
 
+def echo_empty_item_patterns(projects: dict[str, ConfigProject]) -> None:
+    """Print one WARNING per item pattern that matches no item on any root.
+
+    A pattern declared in several mappings of one project is warned about once,
+    and only when none of those mappings finds a match.
+
+    Args:
+        projects: Config file projects.
+    """
+    for managed, pattern in _empty_item_patterns(projects):
+        click.echo(f"WARNING: item pattern '{pattern}' in {managed} matches no item")
+
+
+def load_recorded_items(config_path: Path, old: dict[str, ConfigProject]) -> RecordedItems:
+    """Load what the daemon recorded for the item patterns the snapshot declares.
+
+    Args:
+        config_path: Path to the loaded config file.
+        old: Mapping snapshot.
+
+    Returns:
+        The pattern-matches index and the baseline, or empty records when the
+        snapshot declares no item pattern.
+    """
+    declares = any(patterns_in(mapping.subpaths or ()) for project in old.values() for mapping in project.mappings)
+    if not declares:
+        return RecordedItems()
+    return RecordedItems(load_pattern_matches(config_path), load_baseline(config_path))
+
+
+def _empty_item_patterns(projects: dict[str, ConfigProject]) -> list[tuple[str, str]]:
+    found: dict[tuple[str, str], bool] = {}
+    for project in projects.values():
+        for mapping in project.mappings:
+            roots = (project.managed_project_path, *mapping.targets)
+            for entry in mapping.subpaths or ():
+                if is_item_pattern(entry):
+                    key = (project.managed_project_name, entry)
+                    found[key] = found.get(key, False) or bool(expand_pattern(entry, roots))
+    return [key for key, matched in found.items() if not matched]
+
+
 def _index_projects(projects: dict[str, ConfigProject]) -> dict[str, _ProjectIndex]:
     indexed: dict[str, _ProjectIndex] = {}
     for name, project in projects.items():
         targets: dict[Path, Subpaths] = {}
+        peers: dict[Path, list[Path]] = {}
         for mapping in project.mappings:
             incoming: Subpaths = None if mapping.subpaths is None else frozenset(mapping.subpaths)
-            for target in mapping.targets:
-                key = target.resolve()
+            keys = [target.resolve() for target in mapping.targets]
+            for key in keys:
+                group = peers.setdefault(key, [])
+                group.extend(other for other in keys if other not in group)
                 if key not in targets:
                     targets[key] = incoming
                     continue
@@ -411,25 +536,50 @@ def _index_projects(projects: dict[str, ConfigProject]) -> dict[str, _ProjectInd
                     targets[key] = None
                 else:
                     targets[key] = current | incoming
-        indexed[name] = _ProjectIndex(hub=project.managed_project_path, targets=targets)
+        indexed[name] = _ProjectIndex(
+            managed=project.managed_project_name,
+            hub=project.managed_project_path,
+            targets=targets,
+            peers={key: tuple(group) for key, group in peers.items()},
+        )
     return indexed
 
 
-def _item_removes(old: Subpaths, new: Subpaths, hub: Path) -> list[str]:
+def _scope(index: _ProjectIndex, target: Path) -> _Scope:
+    return _Scope(index.managed, index.hub, target, index.peers[target])
+
+
+def _old_items(entries: Subpaths, scope: _Scope, recorded: RecordedItems) -> set[str]:
+    present = set(_projected_item_names(scope.hub, entries, scope.replicas))
+    return present | recorded.items(scope.managed, entries, scope.target)
+
+
+def _covered(entries: frozenset[str], item: str) -> bool:
+    return any(pattern_matches(entry, item) for entry in entries)
+
+
+def _item_removes(old: Subpaths, new: Subpaths, scope: _Scope, recorded: RecordedItems) -> list[str]:
     if new is None or old == new:
         return []
-    old_set = set(item_names(hub, None if old is None else list(old)))
-    new_set = set(item_names(hub, list(new)))
-    return sorted(old_set - new_set)
+    old_items = _old_items(old, scope, recorded)
+    still_items = set(_projected_item_names(scope.hub, new, scope.replicas))
+    still_items |= {item for item in old_items if _covered(new, item)}
+    return sorted(old_items - still_items)
 
 
-def _item_adds(old: Subpaths, new: Subpaths, hub: Path) -> list[str]:
+def _item_adds(old: Subpaths, new: Subpaths, scope: _Scope, recorded: RecordedItems) -> list[str]:
     if old is None or old == new:
         return []
-    old_set = set(item_names(hub, list(old)))
-    new_set = set(item_names(hub, None if new is None else list(new)))
-    return sorted(new_set - old_set)
+    old_items = _old_items(old, scope, recorded)
+    return sorted(set(_projected_item_names(scope.hub, new, scope.replicas)) - old_items)
 
 
-def _projected_item_names(hub: Path, subpaths: Subpaths) -> frozenset[str]:
-    return frozenset(item_names(hub, None if subpaths is None else list(subpaths)))
+def _supplying_entry(old: Subpaths, item: str) -> str | None:
+    """Return the old item pattern that yielded *item*, or None for a declared literal."""
+    if old is None or item in old:
+        return None
+    return next((entry for entry in sorted(old) if is_item_pattern(entry) and pattern_matches(entry, item)), None)
+
+
+def _projected_item_names(hub: Path, subpaths: Subpaths, replicas: tuple[Path, ...]) -> frozenset[str]:
+    return frozenset(item_names(hub, None if subpaths is None else list(subpaths), replicas))

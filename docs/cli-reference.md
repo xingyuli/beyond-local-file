@@ -96,12 +96,12 @@ blf daemon start
 3. Fails if a mapping file in the set is already loaded by another running set, naming the owner.
 4. First start deletes leftover hub-local `.blf/` next to each mapping file and prints each removed path (skips `~/.blf` itself).
 5. If the set's mapping files differ from the mapping snapshot, classifies the diff in the foreground (same as `reload`): removals print one plan and require confirmation; adds apply after. On a terminal that confirm is asked on the shell screen before the daemon is spawned. Decline (or no TTY when removals exist) starts nothing.
-6. Fails if two items on one target overlap (names equal, or one a path prefix of the other), naming both projects and both paths. Same rule inside one project's subpaths.
+6. Fails if two items on one target overlap (names equal, or one a path prefix of the other), naming both projects and both paths. Same rule inside one project's subpaths. Item patterns are checked on the entries, not on the hub: two entries overlap when some path could match both, and the error ends with a path both match (see [Item overlap](configuration-reference.md#item-overlap)). An item pattern that matches no item prints `WARNING: item pattern '<pattern>' in <project> matches no item` and does not fail start.
 7. Without a terminal, prints out-of-sync and held-copy WARNINGs (no question) and continues. On a terminal the resolve UI is served once the daemon is ready.
 8. Binds IPC, then catch-up. `daemon start` stays in the foreground until phase `ready`. On a terminal it opens a shell screen through catch-up and leaves it up when the daemon is ready. The header names `daemon start` and all projects. One row per managed project being caught up: state (`waiting`, `working`, `done`, or `failed`), the current item, and elapsed time. The header, the rows, and the hint stay put. When the daemon is ready, the output is `Daemon started (pid …)`. Closing the screen restores the terminal and prints that same line. Without a terminal there is no screen and no status line. Live observation starts only in `ready`.
 
    Before the daemon is spawned, removal confirm uses `Enter: y/n` and `Ctrl+C: interrupt`. Ctrl+C closes the screen and starts nothing. While catch-up runs: `Ctrl+C: interrupt`. That prints `Interrupt this command?` with no input line. Interrupt confirm: `Enter: interrupt`, `Esc: resume`. After the daemon is ready: `q: close`. Ctrl+C also closes but is not listed. Closing does not ask for confirmation.
-9. Catch-up: with no baseline, every projection is made to match the managed project (fresh catch-up). A replica that already has different bytes is held (`create-overwrite`), then overwritten; equal bytes stay; a missing projection is copied with no hold. Adding a target (fresh for that replica only) and ingesting a new subpath use the same hold-then-overwrite. With a baseline, only paths that differ from the baseline are queued from the hub and from replicas (update catch-up; stale-base still applies). A replica-only create that never landed on the hub is applied even if that path was marked out-of-sync. Out-of-sync content conflicts stay isolated until resolve. Leftover blf symlinks to the correct managed item become copies. Nested symlink nodes inside a directory item are copied as symlinks.
+9. Catch-up: with no baseline, every projection is made to match the managed project (fresh catch-up). A replica that already has different bytes is held (`create-overwrite`), then overwritten; equal bytes stay; a missing projection is copied with no hold. Adding a target (fresh for that replica only) and ingesting a new subpath use the same hold-then-overwrite. With a baseline, only paths that differ from the baseline are queued from the hub and from replicas (update catch-up; stale-base still applies). An item that exists only on a target replica, whether a declared literal or yielded by an [item pattern](configuration-reference.md#item-patterns), is adopted in both modes: copied to the hub and fanned out. Equal bytes on targets stay in sync. If targets conflict, the target whose path sorts first wins and the other is marked out-of-sync (`stale-base`). A newly added target still has its bytes held (`delete-overwrite`). A replica-only create that never landed on the hub is applied even if that path was marked out-of-sync. Out-of-sync content conflicts stay isolated until resolve. Leftover blf symlinks to the correct managed item become copies. Nested symlink nodes inside a directory item are copied as symlinks.
 
 ### Examples
 
@@ -135,6 +135,18 @@ Overlapping items:
 
 ```
 Error: overlapping items on /Users/username/workspace/project: proj-a 'local-file' and proj-b 'local-file/devops/k8s.md'
+```
+
+With an item pattern, the error ends with a path both entries match:
+
+```
+Error: overlapping items on /t: proj-a '*/adr' and proj-a 'uc-*/adr' (both match 'uc--/adr')
+```
+
+An item pattern that matches no item:
+
+```
+WARNING: item pattern 'module-*/docs/adr' in proj-a matches no item
 ```
 
 ---
@@ -301,6 +313,9 @@ blf managed --schema
       "git": {"is_repo": true, "root": "/Users/me/team-kit"},
       "items": [
         {"path": ".kiro/steering", "hub_path": "/Users/me/team-kit/.kiro/steering"}
+      ],
+      "item_patterns": [
+        {"pattern": "module-*/docs/adr", "hub_pattern": "/Users/me/team-kit/module-*/docs/adr"}
       ]
     }
   ]
@@ -308,6 +323,10 @@ blf managed --schema
 ```
 
 When no ancestor-or-self of `PATH` is a target project, `target` is `null`, `managed` is `false`, and `managed_projects` is empty. `managed` answers at the project level only. Whether one file is projected is answered by `items`. `git.root` is the nearest ancestor of the managed project that holds `.git`, and can be above the managed project directory.
+
+`items` lists explicit entries only: declared literal paths and, for a sync-all mapping, the top-level names present in the managed project. Items yielded by an [item pattern](configuration-reference.md#item-patterns) are not listed. `item_patterns` lists each pattern the managed project declares for the target, in mapping order, as `pattern` (as written in the mapping) and `hub_pattern` (the managed project's absolute path, `/`, and the pattern). It is empty when there are none, and no matches are listed. The field is additive, and `schema_version` stays 1.
+
+A target path belongs to the managed project when it equals an item path, sits under one, or its first N segments match an N-segment pattern. For a pattern match, substitute the same `*` matches into `hub_pattern` to get the hub path: `module-uc/docs/adr/0001.md` matches `module-*/docs/adr`, so its hub file is `/Users/me/team-kit/module-uc/docs/adr/0001.md`.
 
 ### Exit status
 
@@ -336,11 +355,11 @@ blf daemon reload
 ### Behavior
 
 1. Fails if the daemon is not running.
-2. Fails if two items on one target overlap (names equal, or one a path prefix of the other), naming both projects and both paths.
+2. Fails if two items on one target overlap (names equal, or one a path prefix of the other), naming both projects and both paths. An overlap that involves an item pattern ends with a path both entries match.
 3. If the file already matches the snapshot: `Mappings already match the snapshot`.
-4. Removals print one plan (project-remove, then target-remove, then item-remove, inner diffs subsumed) and require confirmation. Adds apply automatically after. On a terminal that confirm is asked on the shell screen before the request is sent.
+4. Removals print one plan (project-remove, then target-remove, then item-remove, inner diffs subsumed) and require confirmation. Adds apply automatically after. Narrowing or removing an item pattern lists one item-remove per item it yielded, each row labelled ` (pattern '<pattern>')`. Replacing explicit entries with one pattern that yields the same items changes nothing. On a terminal that confirm is asked on the shell screen before the request is sent.
 5. Decline commits nothing. No TTY when removals exist also commits nothing.
-6. Warns about out-of-sync paths and held copies and continues. A no-diff reload with leftover rows prints `Mappings already match the snapshot` plus the warning lines and does not open a screen.
+6. Warns about out-of-sync paths and held copies and continues. A no-diff reload with leftover rows prints `Mappings already match the snapshot` plus the warning lines and does not open a screen. An item pattern that matches no item prints `WARNING: item pattern '<pattern>' in <project> matches no item` and does not fail the reload.
 
 The daemon does not watch mapping files. Internal mapping edits from `revlink` / `remove` do not go through reload.
 
@@ -396,6 +415,8 @@ Requires a running daemon. Run it inside the target.
 4. Deletes every projection that is present, removes its matching `.git/info/exclude` entry when applicable, then deletes the managed copy when it is present. An already-absent path is reported as absent.
 5. Removes the item from participating selective `subpath` lists in the configuration. See the [Configuration Reference](configuration-reference.md) for mapping syntax.
 
+An item supplied only by an [item pattern](configuration-reference.md#item-patterns) is rejected, with and without `--force`. A mapping that also lists the path literally supplies it itself.
+
 Without `--force`, a failed preflight leaves all managed items and projections unchanged. `--force` still refuses a path that is not the declared item, an inaccessible target, a path reached through a directory symlink, and a git exclude file that cannot be read. If cleanup fails after preflight, it reports the recovery state and retains later destructive phases when possible. Forced remove does not ask.
 
 #### Terminal
@@ -431,6 +452,7 @@ blf --config ~/my-dev-files/config.yml remove .vscode/settings.json
 | Condition | Message |
 |-----------|---------|
 | PATH is not a managed item | `'{path}' is not a managed item` |
+| PATH is supplied only by an item pattern | `Error: '<rel>' is supplied by pattern '<pattern>' in <project>. Delete it in the managed project or any target project to stop projecting it, or edit the pattern.` |
 | No managed project targets CWD | `No managed project found for current directory: <cwd>` |
 | Daemon is down | `Error: daemon is not running. Start it with: blf daemon start` |
 
@@ -549,6 +571,15 @@ Copy Sync Status:
 Git Exclude Status: ✓
 ```
 
+An item yielded by an [item pattern](configuration-reference.md#item-patterns) is checked as one item like any other, and the verbose lists show the pattern after its name:
+
+```
+Copy Sync Status:
+  ✓ module-uc/docs/adr (pattern 'module-*/docs/adr') (in sync)
+```
+
+The compact table is unchanged.
+
 ### Copy Status Indicators
 
 | Status | Description |
@@ -635,7 +666,7 @@ blf revlink create [OPTIONS] PATH
 ### Behavior
 
 1. Resolves the configuration set (`--config` → `~/.blf/config` → CWD `config.yml`).
-2. Chooses the hub. One managed project targeting CWD: no prompt. PATH already covered by an item: that contribution source, no prompt (then the existing already-covered error). Several hubs targeting CWD and PATH a new item: the same command asks for a 1-based managed project name on the shell screen before the request is sent. No TTY lists the names and exits 1. Ctrl+C on that question closes the screen and sends nothing.
+2. Rejects PATH, with exit 1 and before any hub question, when it overlaps an [item pattern](configuration-reference.md#item-patterns) of any managed project targeting CWD (PATH is matched by the pattern, sits under a match, or is a prefix of one): the daemon already projects it. Then chooses the hub. One managed project targeting CWD: no prompt. PATH already covered by an item: that contribution source, no prompt (then the existing already-covered error). Several hubs targeting CWD and PATH a new item: the same command asks for a 1-based managed project name on the shell screen before the request is sent. No TTY lists the names and exits 1. Ctrl+C on that question closes the screen and sends nothing.
 3. Validates the source path (must exist, must not already be a symlink).
 4. Copies the source to `<managed_project_path>/<relative-path>`. Nested symlink nodes inside a directory are copied as symlinks. Copy I/O failure is an error.
 5. Leaves the original as a regular file or directory.
@@ -704,6 +735,7 @@ With `--dry-run`:
 | Several hubs target CWD, PATH is new | Numbered prompt, then `Choose a managed project:` |
 | Several hubs target CWD, PATH is new, no TTY | `Error: more than one managed project contributes to this directory: <names>` |
 | PATH already covered by an item | Uses that contribution source (no prompt); then the existing already-covered error |
+| PATH overlaps an item pattern | `Error: '<rel>' is covered by pattern '<pattern>' in <project>; the daemon already projects it. Create or edit files under it in the managed project or any target project.` |
 | Daemon is down | `Error: daemon is not running. Start it with: blf daemon start` |
 
 ---
@@ -742,7 +774,7 @@ blf revlink restore [OPTIONS] PATH
 
 1. Resolves the configuration set (`--config` → `~/.blf/config` → CWD `config.yml`).
 2. Resolves the hub from PATH (contribution source). Run it inside the target. Several managed projects targeting CWD is not CWD-level ambiguity.
-3. Validates the path (must exist as a regular file, directory, or leftover symlink; managed copy must exist).
+3. Validates the path (must exist as a regular file, directory, or leftover symlink; managed copy must exist). An item supplied only by an [item pattern](configuration-reference.md#item-patterns) is rejected. A mapping that also lists the path literally supplies it itself.
 4. Leaves the requesting target's file in place (or, for a leftover symlink, replaces it with a real copy).
 5. Deletes the managed copy (non-fatal if this fails — a warning is printed and the restore is still considered successful).
 6. Deletes other replicas' projections of that item (the same destination set create fans out to).
@@ -804,6 +836,7 @@ With `--dry-run`:
 | PATH does not exist | `Error: Path does not exist: <path>` |
 | PATH is not a restorable projection | `Error: Path is not a restorable projection: <path>` |
 | PATH is not a managed item | `'{path}' is not a managed item` |
+| PATH is supplied only by an item pattern | `Error: '<rel>' is supplied by pattern '<pattern>' in <project>. Delete it in the managed project or any target project to stop projecting it, or edit the pattern.` |
 | Managed copy missing (leftover dangling symlink) | `Error: Dangling symlink: managed copy does not exist at <managed>` |
 | Managed copy missing (regular path) | `Error: Managed copy does not exist at <managed>` |
 | No managed project targets CWD | `No managed project found for current directory: <cwd>` |

@@ -125,6 +125,7 @@ type OpResult = FailedResult | CheckResult | CreateResult | RestoreResult | Remo
 _CHECK_SKIPS = frozenset({"missing_project", "missing_target"})
 _GIT_EXCLUDE_ACTIONS = frozenset({"added", "exists"})
 _RESTORE_GIT_STATUSES = frozenset({"removed", "not_found"})
+_OVERLAP_ROW_LENGTH = 5  # target, project_a, item_a, project_b, item_b; an optional witness may follow
 _REMOVE_ARTIFACT_KINDS = frozenset({"copy", "symlink"})
 _REMOVE_CONFIG_STATUSES = frozenset({"updated", "skipped", "repair"})
 _RELOAD_PROBLEMS = frozenset({"snapshot_missing", "overlap", "missing_hub", "unconfirmed"})
@@ -252,7 +253,7 @@ def _row_to_ipc(row: CheckRow) -> dict[str, Any]:
 
 def _copy_to_ipc(copy: LinkCheckResult) -> dict[str, Any]:
     details = copy.details
-    return {
+    payload: dict[str, Any] = {
         "details": {
             "both_changed": list(details.both_changed),
             "in_sync": list(details.in_sync),
@@ -264,6 +265,9 @@ def _copy_to_ipc(copy: LinkCheckResult) -> dict[str, Any]:
         "incorrect": list(copy.incorrect),
         "missing": list(copy.missing),
     }
+    if copy.patterns:
+        payload["patterns"] = dict(copy.patterns)
+    return payload
 
 
 def _git_to_ipc(git: GitExcludeStatus) -> dict[str, Any]:
@@ -329,6 +333,7 @@ def _copy_from_ipc(raw: object) -> LinkCheckResult | None:
             target_changed=_names_list(details_raw.get("target_changed")),
             both_changed=_names_list(details_raw.get("both_changed")),
         ),
+        patterns=_patterns_map(raw.get("patterns")),
     )
 
 
@@ -352,6 +357,14 @@ def _names_list(raw: object) -> list[str]:
     if not isinstance(raw, list | tuple):
         raise ValueError("check names must be a list")
     return [str(item) for item in raw]
+
+
+def _patterns_map(raw: object) -> dict[str, str]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("check patterns must be an object")
+    return {str(item): str(pattern) for item, pattern in raw.items()}
 
 
 def _names_set(raw: object) -> set[str]:
@@ -767,12 +780,17 @@ def _reload_to_ipc(result: ReloadResult) -> dict[str, Any]:
         "exit_code": result.exit_code,
         "kind": "reload",
         "missing_hubs": list(result.missing_hubs),
-        "overlaps": [
-            [overlap.target.as_posix(), overlap.project_a, overlap.item_a, overlap.project_b, overlap.item_b]
-            for overlap in result.overlaps
-        ],
+        "overlaps": [_overlap_to_ipc(overlap) for overlap in result.overlaps],
         "problem": result.problem,
     }
+
+
+def _overlap_to_ipc(overlap: ItemOverlap) -> list[str]:
+    """Encode one overlap; the witness is appended only when present."""
+    row = [overlap.target.as_posix(), overlap.project_a, overlap.item_a, overlap.project_b, overlap.item_b]
+    if overlap.witness is not None:
+        row.append(overlap.witness)
+    return row
 
 
 def _reload_from_ipc(payload: dict[str, Any]) -> ReloadResult:
@@ -803,10 +821,9 @@ def _overlaps_from_ipc(raw: object) -> tuple[ItemOverlap, ...]:
     for item in raw:
         if not isinstance(item, list | tuple):
             raise ValueError("reload overlap must have a target, two projects, and two items")
-        try:
-            target, project_a, item_a, project_b, item_b = item
-        except ValueError:
-            raise ValueError("reload overlap must have a target, two projects, and two items") from None
+        if len(item) not in (_OVERLAP_ROW_LENGTH, _OVERLAP_ROW_LENGTH + 1):
+            raise ValueError("reload overlap must have a target, two projects, and two items")
+        target, project_a, item_a, project_b, item_b, *rest = item
         overlaps.append(
             ItemOverlap(
                 target=Path(str(target)),
@@ -814,6 +831,7 @@ def _overlaps_from_ipc(raw: object) -> tuple[ItemOverlap, ...]:
                 item_a=str(item_a),
                 project_b=str(project_b),
                 item_b=str(item_b),
+                witness=str(rest[0]) if rest else None,
             )
         )
     return tuple(overlaps)

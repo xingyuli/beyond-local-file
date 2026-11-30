@@ -12,7 +12,7 @@ from rich.console import Console
 from rich.table import Table
 
 from ..daemon.store import BaselineTrees
-from ..discovery import item_names
+from ..discovery import item_names, supplying_patterns
 from ..git_manager import GitExcludeManager
 from ..model.config import ConfigProject
 from ..model.processing import MappingUnit
@@ -43,6 +43,8 @@ class LinkCheckResult:
     missing: list[str] = field(default_factory=list)
     incorrect: list[str] = field(default_factory=list)
     details: CopyCheckDetails = field(default_factory=CopyCheckDetails)
+    patterns: dict[str, str] = field(default_factory=dict)
+    """Item name to the item pattern that supplied it. Literal and sync-all items are absent."""
 
 
 @dataclass
@@ -84,7 +86,7 @@ def check(  # noqa: PLR0913
     prepared = [
         (unit, names)
         for unit in translate_config_to_mapping_units(projects)
-        if (names := item_names(unit.managed_project_path, unit.subpaths))
+        if (names := item_names(unit.managed_project_path, unit.subpaths, unit.mapping_targets))
     ]
     total = unit_count if unit_count else len(prepared)
     rows: list[CheckRow] = []
@@ -199,6 +201,11 @@ class LinkCheckFormatter:
         ]
         return "\n".join(lines) + "\n"
 
+    def _named(self, item: str) -> str:
+        """Return *item*, followed by the item pattern that supplied it when there is one."""
+        pattern = self.link_result.patterns.get(item)
+        return item if pattern is None else f"{item} (pattern '{pattern}')"
+
     def _link_status_lines(self) -> list[str]:
         has_issues = self.link_result.missing or self.link_result.incorrect
         if has_issues:
@@ -207,15 +214,15 @@ class LinkCheckFormatter:
                 f"  Exists: {len(self.link_result.exists)}",
             ]
             for item in self.link_result.exists:
-                lines.append(f"    ✓ {item}")
+                lines.append(f"    ✓ {self._named(item)}")
             if self.link_result.incorrect:
                 lines.append(f"  Incorrect: {len(self.link_result.incorrect)}")
                 for item in self.link_result.incorrect:
-                    lines.append(f"    ⚠ {item} (not a copy)")
+                    lines.append(f"    ⚠ {self._named(item)} (not a copy)")
             if self.link_result.missing:
                 lines.append(f"  Missing: {len(self.link_result.missing)}")
                 for item in self.link_result.missing:
-                    lines.append(f"    ✗ {item}")
+                    lines.append(f"    ✗ {self._named(item)}")
             return lines
         return ["\nCopy Status: ✓"]
 
@@ -223,15 +230,15 @@ class LinkCheckFormatter:
         details = self.link_result.details
         lines = ["\nCopy Sync Status:"]
         for item in details.in_sync:
-            lines.append(f"  ✓ {item} (in sync)")
+            lines.append(f"  ✓ {self._named(item)} (in sync)")
         for item in details.mismatched:
-            lines.append(f"  ⚠ {item} (mismatch)")
+            lines.append(f"  ⚠ {self._named(item)} (mismatch)")
         for item in details.managed_changed:
-            lines.append(f"  ⚠ {item} (managed changed)")
+            lines.append(f"  ⚠ {self._named(item)} (managed changed)")
         for item in details.target_changed:
-            lines.append(f"  ⚠ {item} (target changed)")
+            lines.append(f"  ⚠ {self._named(item)} (target changed)")
         for item in details.both_changed:
-            lines.append(f"  ✗ {item} (conflict - both changed)")
+            lines.append(f"  ✗ {self._named(item)} (conflict - both changed)")
         return lines
 
     def _exclude_status_lines(self) -> list[str]:
@@ -348,7 +355,8 @@ def _check_copies(
     in_sync: list[str] = []
     missing: list[str] = []
     incorrect: list[str] = []
-    for name in item_names(unit.managed_project_path, unit.subpaths):
+    names = item_names(unit.managed_project_path, unit.subpaths, unit.mapping_targets)
+    for name in names:
         if on_progress is not None:
             on_progress(unit_index, unit_count, name)
         hub_file = unit.managed_project_path / name
@@ -376,7 +384,13 @@ def _check_copies(
         status_map[status].append(name)
         if status == SyncStatus.IN_SYNC:
             in_sync.append(name)
-    return LinkCheckResult(exists=in_sync, missing=missing, incorrect=incorrect, details=details)
+    return LinkCheckResult(
+        exists=in_sync,
+        missing=missing,
+        incorrect=incorrect,
+        details=details,
+        patterns=supplying_patterns(names, unit.subpaths),
+    )
 
 
 def _check_git_excludes(target_path: Path, item_names: set[str]) -> GitExcludeStatus | None:

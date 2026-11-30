@@ -23,6 +23,8 @@ class MappingUnit:
         display_name: Computed display name with suffix for output.
         mapping_index: Which mapping this unit comes from (0-based).
         target_index: Which target within the mapping (0-based).
+        mapping_targets: Every target of this unit's mapping, in mapping order.
+            Item patterns expand against the hub and these roots.
 
     Display name format:
         - Single mapping, single target:   "project"
@@ -51,3 +53,4 @@ class MappingUnit:
     display_name: str
     mapping_index: int
     target_index: int
+    mapping_targets: tuple[Path, ...] = ()

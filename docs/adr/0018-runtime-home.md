@@ -7,12 +7,14 @@ Layout:
 ```
 ~/.blf/
   config
-  run/global/{pid,port,ready,log,mapping-snapshot.yml,baseline/<managed-project>/...}
+  run/global/{pid,port,ready,log,mapping-snapshot.yml,pattern-matches.yml,baseline/<managed-project>/...}
   run/file-<sha256 of resolved mapping yaml>/{...}
   held/<sha256 of managed project path>/
 ```
 
 ``sync-state.yml`` is gone. It was the ``link sync`` book. Baseline in the set run directory is the daemon's per-path truth. ``link check`` hashes managed vs target live (0006); baseline only labels which side moved.
+
+``pattern-matches.yml`` is a derived index of the items each item pattern last matched (0040). It is rebuilt from the baseline rows and the disks when it disagrees, and it is safe to delete.
 
 Held copies move out of ``.blf-held/`` in the managed project (location only; hold reasons stay 0009). Discovery still skips a leftover ``.blf-held/`` name. New holds are written under ``~/.blf/held/<hash>/``.
 

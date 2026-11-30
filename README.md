@@ -226,6 +226,18 @@ project-c:
 
 Only the listed subpaths are projected. Intermediate directories are created automatically. Files and directories are both physical copies.
 
+**Item patterns:** a subpath entry that contains `*` matches one or more characters inside one path segment, so one entry covers every module. The daemon adopts a new match without a reload. An entry that starts with `*` must be quoted, because YAML reads a leading `*` as an alias.
+
+```yaml
+project-c:
+  target: /Users/username/workspace/project-c
+  subpath:
+    - module-*/docs/adr
+    - "*/GLOSSARY.md"
+```
+
+See [Item patterns](docs/configuration-reference.md#item-patterns) for the rules and what is rejected.
+
 **Multiple targets:** The `target` key accepts a string or list in all formats.
 
 `copy: true` is not a valid option. Every projection is already a copy; leftover `copy: true` in a mapping or subpath entry is rejected at config load:

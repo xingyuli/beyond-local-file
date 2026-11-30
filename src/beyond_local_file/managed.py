@@ -15,7 +15,8 @@ from pathlib import Path
 from types import UnionType
 from typing import Any, Literal, get_args, get_origin, get_type_hints
 
-from beyond_local_file.contribution import mapping_item_names, projects_targeting
+from beyond_local_file.contribution import project_entries, projects_targeting
+from beyond_local_file.item_pattern import is_item_pattern
 from beyond_local_file.model.config import ConfigProject
 
 _JSON_SCHEMA_DIALECT = "https://json-schema.org/draft/2020-12/schema"
@@ -44,13 +45,42 @@ class ManagedItem:
     path: str = field(
         metadata={
             "description": "Item path relative to the target root. A directory item covers every file inside it. "
-            "A path in the target belongs to the managed project when it equals this path or sits under it."
+            "A path in the target belongs to the managed project when it equals this path or sits under it "
+            "(or is covered by an entry of item_patterns)."
         }
     )
     hub_path: str = field(
         metadata={
             "description": "Absolute path of the item in the managed project. For a file inside a directory item, "
             "append the rest of its path."
+        }
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class ManagedItemPattern:
+    """A pattern the managed project declares for items in the target, not expanded here.
+
+    In a pattern, `*` stands for one or more characters of any kind (including `.`) inside ONE path
+    segment, never `/`. A segment that is only `*` is any one segment. Depth is fixed: a pattern with
+    N segments covers a target path when its first N segments match, so everything under a match is
+    covered. Patterns are declared, not expanded: no list of matches is given. Substitute the same
+    `*` matches into pattern and hub_pattern to get the target path and its hub path.
+    """
+
+    pattern: str = field(
+        metadata={
+            "description": "Pattern relative to the target root, as written in the mapping, for example "
+            "module-*/docs/adr. `*` is one or more characters of any kind (including `.`) inside one path "
+            "segment, never `/`. A target path belongs to the managed project when its first N segments "
+            "match the pattern's N segments."
+        }
+    )
+    hub_pattern: str = field(
+        metadata={
+            "description": "The same pattern anchored at the managed project: its absolute path joined with "
+            "the pattern, with '/' separators. Substitute the same `*` matches as in pattern to get the "
+            "hub path of a covered target path."
         }
     )
 
@@ -64,8 +94,19 @@ class ManagedProject:
     git: GitState = field(metadata={"description": "Git state of the managed project directory."})
     items: list[ManagedItem] = field(
         metadata={
-            "description": "Items this managed project projects into the target, from item discovery. "
-            "A declared item that is still missing in the managed project is listed."
+            "description": "Explicit items this managed project projects into the target: declared literal "
+            "paths (listed even when still missing in the managed project) and, for a sync-all mapping, the "
+            "top-level names present in the managed project. Items yielded by a pattern are not listed; "
+            "patterns are in item_patterns. A target path belongs to the managed project when it equals an "
+            "item path, sits under one, or is covered by an item pattern."
+        }
+    )
+    item_patterns: list[ManagedItemPattern] = field(
+        metadata={
+            "description": "Item patterns this managed project declares for the target, in mapping order, "
+            "each once. `*` is one or more characters of any kind (including `.`) inside one path segment, "
+            "never `/`. Patterns are declared, not expanded: no list of matches is given. Empty when the "
+            "managed project declares none."
         }
     )
 
@@ -100,7 +141,7 @@ class ManagedAnswer:
     managed: bool = field(
         metadata={
             "description": "True when a target project was found. It answers at the project level only. "
-            "To learn whether one file is projected, check managed_projects[].items."
+            "To learn whether one file is projected, check managed_projects[].items and item_patterns."
         }
     )
     managed_projects: list[ManagedProject] = field(
@@ -157,6 +198,9 @@ _EXAMPLE = ManagedAnswer(
             path="/Users/me/team-kit",
             git=GitState(is_repo=True, root="/Users/me/team-kit"),
             items=[ManagedItem(path=".kiro/steering", hub_path="/Users/me/team-kit/.kiro/steering")],
+            item_patterns=[
+                ManagedItemPattern(pattern="module-*/docs/adr", hub_pattern="/Users/me/team-kit/module-*/docs/adr")
+            ],
         )
     ],
 )
@@ -193,11 +237,15 @@ def managed_answer(projects: dict[str, ConfigProject], path: Path) -> dict[str, 
 
 def _project_entry(project: ConfigProject, target: Path) -> ManagedProject:
     hub = project.managed_project_path
+    entries = list(dict.fromkeys(project_entries(project, target)))
     return ManagedProject(
         name=project.managed_project_name,
         path=str(hub),
         git=_git_state(hub),
-        items=[ManagedItem(path=name, hub_path=str(hub / name)) for name in mapping_item_names(project, target)],
+        items=[ManagedItem(path=name, hub_path=str(hub / name)) for name in entries if not is_item_pattern(name)],
+        item_patterns=[
+            ManagedItemPattern(pattern=name, hub_pattern=f"{hub}/{name}") for name in entries if is_item_pattern(name)
+        ],
     )
 
 

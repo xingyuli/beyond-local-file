@@ -290,6 +290,62 @@ my-project:
 - Only listed subpaths are projected
 - Intermediate directories created automatically
 - Files and directories are physical copies
+- An entry that contains `*` is an [item pattern](#item-patterns)
+
+### Item patterns
+
+A subpath entry that contains `*` is an **item pattern**. It replaces one entry per module when the entries differ in one path segment:
+
+```yaml
+my-project:
+  target: /path/to/target
+  subpath:
+    - module-*/docs/adr
+    - module-*/GLOSSARY.md
+```
+
+`module-uc/docs/adr` and `module-device/docs/adr` are projected, and so is each later `module-*` directory that has that path, with no new entry. The `path:` spelling takes a pattern too (`- path: module-*/GLOSSARY.md`).
+
+**Grammar:**
+
+| Rule | Detail |
+|------|--------|
+| `*` | One or more characters of any kind, including `.`, inside one path segment. Never `/`. Several `*` per segment are allowed (`v*.*/notes`). |
+| Segment that is only `*` | Any one segment (`*/adr` matches `uc/adr`). It is never the last segment: `docs/*` and a bare `*` are rejected, because `docs` (or sync-all) already covers them. |
+| Depth | Fixed. The pattern and a path it matches have the same number of segments. |
+| Other characters | `?`, `[`, and `{` are literal. Matching is case-sensitive. |
+
+**Quoting.** YAML reads a leading `*` as an alias, so an entry that starts with `*` is quoted:
+
+```yaml
+subpath:
+  - "*/adr"          # leading * needs quotes
+  - module-*/adr     # no quotes needed
+```
+
+The mapping files stay standard YAML.
+
+**Rejected at load.** An entry that contains `*` is rejected for `**`, a last segment that is only `*`, an empty segment, a `.` or `..` segment, or an absolute path:
+
+```
+Project 'my-project' mapping 1: invalid item pattern 'module-**/adr': '**' is not allowed in an item pattern
+```
+
+Entries without `*` are not validated.
+
+**Behavior:**
+- The daemon keeps the declared pattern and expands it against the managed project (the hub) and every target of that mapping at start, at reload, and on every idle tick (15 s). A new matching path on the hub or on a target is adopted without a reload.
+- A match on the hub is fanned out to the targets. A match on a target is copied to the hub first, then fanned out.
+- `*` matches names that start with `.`. The held-copy directory is never matched. Intermediate directories must be real directories; a symlinked directory is not followed. The last segment may match a file, a directory, or a symlink.
+- An item stays watched until its delete has been applied.
+- A pattern that matches no item is allowed. `daemon start` and `daemon reload` print `WARNING: item pattern 'module-*/docs/adr' in my-project matches no item` and continue.
+- Replacing explicit entries with one pattern that yields the same items changes nothing on reload. Narrowing or removing a pattern lists one item-remove per item in the removal plan, each labelled ` (pattern '<pattern>')`.
+- Each item a pattern yields gets its own `.git/info/exclude` entry on every target, written when the item is first observed and removed when its removal is observed.
+- `revlink create` is rejected for a path a pattern covers, and `revlink restore` and `remove` are rejected for an item only a pattern supplies. See [CLI Reference](cli-reference.md#revlink-create--adopt-a-file-into-the-managed-workflow).
+- The items each pattern last matched are kept in `pattern-matches.yml` in the set run directory. It is a derived index and is rebuilt from the baseline and the disks when it disagrees, so it is safe to delete.
+- Fresh catch-up adopts an item that exists only on a target replica, whether declared or yielded by a pattern: it is copied to the hub and fanned out. Equal bytes stay in sync. If targets conflict, the target whose path sorts first wins and the other is marked out-of-sync (`stale-base`). A newly added target still has its bytes held (`delete-overwrite`).
+
+See ADR 0040.
 
 ### Copy-only projections
 
@@ -364,6 +420,29 @@ Error: overlapping items on /path/to/target: proj-a 'local-file' and proj-b 'loc
 
 Distinct siblings on one target are fine (`.vscode` and `.kiro/hooks`). Flatten owned files into the directory item, or use disjoint items.
 
+An [item pattern](#item-patterns) is checked on the entries, not on what the hub holds, and only among entries that feed the same target (entries for different targets never interact). Two entries overlap when some path could match both, or when the first N segments of the longer one could match the shorter, where N is the shorter's segment count:
+
+| Entries | Overlap |
+|---------|---------|
+| `*/adr` and `uc-*/adr` | Yes |
+| `module-*` and `module-uc/docs/adr` | Yes |
+| `a-*/x` and `b-*/x` | No |
+
+```yaml
+# Illegal: both entries match uc-x/adr
+proj-a:
+  target: /t
+  subpath:
+    - "*/adr"
+    - uc-*/adr
+```
+
+The error names both entries and ends with a path both match:
+
+```
+Error: overlapping items on /t: proj-a '*/adr' and proj-a 'uc-*/adr' (both match 'uc--/adr')
+```
+
 ---
 
 ## Configuration Rules
@@ -372,11 +451,11 @@ Distinct siblings on one target are fine (`.vscode` and `.kiro/hooks`). Flatten 
 |------|-------------|
 | **Project names** | Directory names in your managed files location |
 | **Target paths** | Must be absolute paths |
-| **Subpaths** | Relative to the project directory |
+| **Subpaths** | Relative to the project directory; an entry with `*` is an item pattern |
 | **Mapping types** | Simple string (project all) or dict (selective subpaths) |
 | **Target key** | Accepts string or list in dict mappings |
 | **Projections** | Always physical copies (files and directories); nested symlink nodes stay links |
-| **Item overlap** | Item names on one target must be disjoint (not equal, not a path prefix) |
+| **Item overlap** | Item names on one target must be disjoint (not equal, not a path prefix); patterns are checked on the entries |
 | **`copy:` key** | Rejected at load; not a valid option |
 
 ---

@@ -47,9 +47,17 @@ from .log import (
 )
 from .notice import emit_desktop_notices
 from .oos_held import list_oos_and_held
+from .pattern_matches import refresh_pattern_matches_memory
 from .process import write_ready
 from .resolve_ui import ResolveHttp, start_resolve_ui, stop_resolve_ui
-from .store import BaselineTrees, load_baseline, load_snapshot, mappings_equal, save_baseline, save_snapshot
+from .store import (
+    BaselineTrees,
+    load_baseline,
+    load_snapshot,
+    mappings_equal,
+    save_baseline,
+    save_snapshot,
+)
 from .workers import WorkerUnit, build_worker_units, route_worker_unit
 
 _TEST_HOLD_ENV = "BLF_TEST_CATCHUP_HOLD"
@@ -260,7 +268,7 @@ def _catch_up_unit(config_path: Path, unit: WorkerUnit, on_line: ProgressCallbac
         return
     unit.live.replace_projects(subset)
     trees = catch_up_live(unit.live, started_with_baseline=True, on_line=on_line)
-    save_baseline(config_path, trees, subset)
+    save_baseline(config_path, trees, subset, mapping_names=unit.live.mapping_item_names())
 
 
 def _catch_up_new_unit(
@@ -286,7 +294,7 @@ def _check_unit_count(projects: dict[str, ConfigProject]) -> int:
     return sum(
         1
         for unit in translate_config_to_mapping_units(projects)
-        if item_names(unit.managed_project_path, unit.subpaths)
+        if item_names(unit.managed_project_path, unit.subpaths, unit.mapping_targets)
     )
 
 
@@ -480,7 +488,13 @@ def _execute_unit_request(
     if op in {"create", "restore", "remove", "reload"}:
         applied = unit.live.apply()
         if applied:
-            save_baseline(request_config, unit.live.baseline, unit.live.projects, changed_rels=applied)
+            save_baseline(
+                request_config,
+                unit.live.baseline,
+                unit.live.projects,
+                changed_rels=applied,
+                mapping_names=unit.live.mapping_item_names(),
+            )
     mutating_shell = op in {"create", "restore", "remove"}
     response = handle_request(
         request_config,
@@ -641,6 +655,7 @@ def _catch_up_and_persist(
     if echo_item_path_overlaps(projects):
         return None
 
+    refresh_pattern_matches_memory(config_path)
     trees = run_catch_up(
         projects,
         ConfigurationSet(config_path).run_directory,
@@ -672,7 +687,13 @@ def _enqueue_resolve(runtime: _LiveRuntime) -> Callable[[str, str, bytes], dict]
 
 def _run_resolve(config_path: Path, unit: WorkerUnit, rel: str, content: bytes) -> None:
     unit.live.resolve(rel, content)
-    save_baseline(config_path, unit.live.baseline, unit.live.projects, changed_rels=[rel])
+    save_baseline(
+        config_path,
+        unit.live.baseline,
+        unit.live.projects,
+        changed_rels=[rel],
+        mapping_names=unit.live.mapping_item_names(),
+    )
 
 
 def _enqueue_discard(runtime: _LiveRuntime) -> Callable[[str, str, str], dict]:

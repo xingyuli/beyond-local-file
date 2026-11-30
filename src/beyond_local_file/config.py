@@ -13,6 +13,7 @@ from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap, CommentedSeq
 
 from .file_locks import locked_path
+from .item_pattern import validate_entry
 from .model.config import ConfigProject, Mapping
 
 
@@ -41,6 +42,23 @@ def _unsupported_copy_option(project_name: str, mapping_index: int) -> ConfigErr
     return ConfigError(
         f"Unsupported option 'copy: true' (project: {project_name}, mapping: {mapping_index}, key: {_KEY_COPY})"
     )
+
+
+def _invalid_item_pattern(project_name: str, mapping_index: int, entry: str, reason: str) -> ConfigError:
+    """Build the load error for a malformed item pattern."""
+    return ConfigError(f"Project '{project_name}' mapping {mapping_index}: invalid item pattern '{entry}': {reason}")
+
+
+def _check_item_pattern(entry: str, *, project_name: str, mapping_index: int) -> None:
+    """Raise ``ConfigError`` when *entry* is a malformed item pattern; literals pass.
+
+    A non-string entry (a malformed ``path:`` value) is left to existing behavior.
+    """
+    if not isinstance(entry, str):
+        return
+    reason = validate_entry(entry)
+    if reason is not None:
+        raise _invalid_item_pattern(project_name, mapping_index, entry, reason)
 
 
 class Config:
@@ -177,31 +195,37 @@ class Config:
 
         Each entry can be a plain string or a dict with ``path``.
         ``copy: true`` is rejected — every projection is a copy.
+        An entry that contains ``*`` is an item pattern and is validated; it
+        is kept as written, never expanded. Literal entries are not validated.
 
         Args:
             raw: Raw subpath value from YAML — string, list, or None.
-            project_name: Project key, used in the ``copy: true`` error.
-            mapping_index: 1-based mapping index, used in the ``copy: true`` error.
+            project_name: Project key, used in load errors.
+            mapping_index: 1-based mapping index, used in load errors.
 
         Returns:
             Subpath list, or None when the mapping has no subpaths.
 
         Raises:
-            ConfigError: If a subpath entry still has ``copy: true``.
+            ConfigError: If a subpath entry still has ``copy: true`` or is a
+                malformed item pattern.
         """
         if raw is None:
             return None
 
         if isinstance(raw, str):
+            _check_item_pattern(raw, project_name=project_name, mapping_index=mapping_index)
             return [raw]
 
         subpaths: list[str] = []
 
         for entry in raw:
             if isinstance(entry, str):
+                _check_item_pattern(entry, project_name=project_name, mapping_index=mapping_index)
                 subpaths.append(entry)
             elif isinstance(entry, dict) and "path" in entry:
                 path = entry["path"]
+                _check_item_pattern(path, project_name=project_name, mapping_index=mapping_index)
                 subpaths.append(path)
                 if entry.get(_KEY_COPY, False):
                     raise _unsupported_copy_option(project_name, mapping_index)
@@ -291,14 +315,15 @@ class Config:
 
         Args:
             mapping_dict: Dictionary with 'target' key and optional 'subpath'.
-            project_name: Project key, used in the ``copy: true`` error.
-            mapping_index: 1-based mapping index, used in the ``copy: true`` error.
+            project_name: Project key, used in load errors.
+            mapping_index: 1-based mapping index, used in load errors.
 
         Returns:
             Mapping with targets and subpaths.
 
         Raises:
-            ConfigError: If the mapping still has ``copy: true``.
+            ConfigError: If the mapping still has ``copy: true`` or a subpath
+                entry is a malformed item pattern.
         """
         if mapping_dict.get(_KEY_COPY, False):
             raise _unsupported_copy_option(project_name, mapping_index)

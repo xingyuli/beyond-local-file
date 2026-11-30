@@ -10,10 +10,15 @@ from typing import Any
 import yaml
 
 from beyond_local_file.configuration_set import ConfigurationSet
-from beyond_local_file.discovery import item_names
 from beyond_local_file.model.config import ConfigProject, Mapping
 
 from .log import log_duration
+from .pattern_matches import (
+    MappingItemNames,
+    drop_removed_pattern_projects,
+    mapping_item_names_of,
+    persist_pattern_matches,
+)
 
 SNAPSHOT_NAME = "mapping-snapshot.yml"
 BASELINE_NAME = "baseline.yml"
@@ -67,12 +72,13 @@ def baseline_dir(config_path: Path) -> Path:
 
 
 def drop_removed_baseline_projects(config_path: Path, keep: set[str]) -> None:
-    """Delete item-document trees for managed projects no longer in the set.
+    """Delete item-document trees and pattern-match entries of managed projects no longer in the set.
 
     Args:
         config_path: Path to the loaded mapping file.
         keep: Managed project names that still have mappings.
     """
+    drop_removed_pattern_projects(config_path, keep)
     root = baseline_dir(config_path)
     if not root.is_dir():
         return
@@ -218,6 +224,7 @@ def save_baseline(
     projects: dict[str, ConfigProject] | None = None,
     *,
     changed_rels: Iterable[str] | None = None,
+    mapping_names: MappingItemNames | None = None,
 ) -> None:
     """Persist the per-path baseline.
 
@@ -232,6 +239,10 @@ def save_baseline(
         projects: Committed mappings that group replica roots into documents.
         changed_rels: Relative paths whose documents should be rewritten. None
             rewrites every item document.
+        mapping_names: The live observer's item names per mapping (see
+            :func:`mapping_key`). When given, pattern mappings use them instead
+            of expanding patterns on disk again; mappings without a key fall
+            back to disk discovery.
     """
     normalize_baseline(trees)
     _drop_ancestor_bytes(trees)
@@ -239,9 +250,10 @@ def save_baseline(
         _save_baseline_yaml(config_path, trees)
         _remember_baseline(config_path, trees, replace=True)
         return
-    _save_baseline_documents(config_path, trees, projects, changed_rels=changed_rels)
+    _save_baseline_documents(config_path, trees, projects, changed_rels=changed_rels, mapping_names=mapping_names)
     baseline_path(config_path).unlink(missing_ok=True)
     _remember_baseline(config_path, trees, replace=changed_rels is None)
+    persist_pattern_matches(config_path, projects, trees, mapping_names)
 
 
 def _copy_trees(trees: BaselineTrees) -> BaselineTrees:
@@ -513,11 +525,14 @@ def _save_baseline_documents(
     trees: BaselineTrees,
     projects: dict[str, ConfigProject],
     changed_rels: Iterable[str] | None = None,
+    mapping_names: MappingItemNames | None = None,
 ) -> None:
     root = baseline_dir(config_path)
     root.mkdir(parents=True, exist_ok=True)
     wanted = None if changed_rels is None else set(changed_rels)
-    documents = _resolve_document_path_collisions(_item_documents(projects, trees, changed_rels=wanted))
+    documents = _resolve_document_path_collisions(
+        _item_documents(projects, trees, changed_rels=wanted, mapping_names=mapping_names)
+    )
     selected: dict[str, BaselineTrees]
     if wanted is None:
         selected = _merge_documents(documents)
@@ -543,12 +558,13 @@ def _item_documents(
     projects: dict[str, ConfigProject],
     trees: BaselineTrees,
     changed_rels: set[str] | None = None,
+    mapping_names: MappingItemNames | None = None,
 ) -> list[tuple[str, BaselineTrees]]:
     items_by_project: dict[str, dict[str, Path]] = {}
     for project in projects.values():
         slot = items_by_project.setdefault(project.managed_project_name, {})
-        for mapping in project.mappings:
-            for name in item_names(project.managed_project_path, mapping.subpaths):
+        for index, mapping in enumerate(project.mappings):
+            for name in mapping_item_names_of(project, index, mapping, mapping_names):
                 slot[name] = project.managed_project_path / name
     selected, file_only = _projects_for_documents(projects, items_by_project, changed_rels)
     documents: list[tuple[str, BaselineTrees]] = []

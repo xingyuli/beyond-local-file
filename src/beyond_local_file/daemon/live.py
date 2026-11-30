@@ -12,7 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from beyond_local_file.discovery import item_names, rel_in_items
+from beyond_local_file import item_pattern
+from beyond_local_file.discovery import rel_in_items
 from beyond_local_file.git_manager import GitExcludeManager
 from beyond_local_file.held import (
     HELD_DIR,
@@ -24,10 +25,11 @@ from beyond_local_file.held import (
     store_held_copy,
 )
 from beyond_local_file.model.config import ConfigProject
-from beyond_local_file.model.translator import translate_config_to_mapping_units
 from beyond_local_file.projection import copy_projection
 
+from .item_sets import ItemSets, WatchRoot
 from .log import duration_ms, log_duration, worker_print
+from .pattern_matches import MappingItemNames
 from .store import (
     REASON_FAN_OUT_MISMATCH,
     REASON_STALE_BASE,
@@ -548,14 +550,6 @@ class PathChange:
     base_gen: int
 
 
-@dataclass(frozen=True)
-class _WatchRoot:
-    root: Path
-    item_names: tuple[str, ...]
-    is_hub: bool
-    item_hubs: dict[str, Path]
-
-
 class LiveSync:
     """Observe item trees, coalesce per (path, source replica), apply at the hub, fan out."""
 
@@ -584,7 +578,10 @@ class LiveSync:
         self._mailbox: dict[tuple[str, str], PathChange] = {}
         self._oos: set[tuple[str, str]] = _oos_from_baseline(baseline)
         self._last_source: dict[tuple[str, str], Path] = {}
-        self._watch_roots = _build_watch_roots(projects)
+        self._item_sets = ItemSets()
+        self._last_seen: BaselineTrees = {}
+        self._watch_roots: list[WatchRoot] = []
+        self._rebuild_watch_roots()
         self._remembered: dict[tuple[str, str], _RememberedHash] = {}
         if last_seen_from_baseline:
             self._last_seen = _last_seen_from_baseline(baseline)
@@ -595,6 +592,18 @@ class LiveSync:
     def baseline(self) -> BaselineTrees:
         """Return the in-memory baseline trees."""
         return self._baseline
+
+    def mapping_item_names(self) -> MappingItemNames:
+        """Return the item names this observer holds for each mapping that declares an item pattern.
+
+        Mappings without an item pattern are absent.
+
+        Returns:
+            Names keyed by ``mapping_key(project name, hub path, mapping index)``.
+        """
+        if self._item_sets.take_stale():
+            self._refresh_pattern_items()
+        return self._item_sets.pattern_mapping_names()
 
     @property
     def projects(self) -> dict[str, ConfigProject]:
@@ -616,15 +625,17 @@ class LiveSync:
         Returns:
             Whatever :meth:`tick` returns.
         """
+        self._refresh_pattern_items()
         saved = self._watch_roots
         self._watch_roots = [watch for watch in saved if str(watch.root) not in replicas]
         try:
-            return self.tick(reason)
+            with self._item_sets.refresh_suspended():
+                return self.tick(reason)
         finally:
             self._watch_roots = saved
 
     def tick(self, reason: str = "idle") -> bool:
-        """Observe current trees into the mailbox, then apply pending changes.
+        """Re-expand item patterns, observe current trees, then apply pending changes.
 
         Args:
             reason: Why this tick ran (``idle`` or another caller-supplied label).
@@ -634,6 +645,7 @@ class LiveSync:
             True if any mailbox entry was applied or attempted, or isolation
             state changed (out-of-sync marked or cleared).
         """
+        self._refresh_pattern_items()
         started = time.perf_counter()
         self._deleted_rels = set()
         stats = ScanStats()
@@ -665,33 +677,145 @@ class LiveSync:
             scanned = _scan_items(watch.root, list(watch.item_names), collected, self._remembered)
             last = self._last_seen.get(str(watch.root), {})
             for rel in set(scanned) | set(last):
-                new = scanned.get(rel) or path_state(False, None)
-                old = last.get(rel) or path_state(False, None)
-                if state_equal(old, new):
-                    continue
-                if _path_under_symlink(watch.root, rel):
-                    self._drop_unsnapshotted(watch.root, rel)
-                    continue
-                kind = _classify(old, new)
-                owner = _owner_hub(watch, rel)
-                if self._is_oos(watch.root, rel):
-                    hub_now = scan_path_state(owner, rel)
-                    if state_equal(new, hub_now):
-                        self._clear_oos(watch.root, rel, owner)
-                        continue
-                    if kind != "delete":
-                        continue
-                old_present = is_present(old)
-                self._mailbox[(rel, str(watch.root))] = PathChange(
-                    rel=rel,
-                    source=watch.root,
-                    hub=owner,
-                    kind=kind,
-                    base_present=old_present,
-                    base_hash=old.get("hash") if old_present else None,
-                    base_gen=get_generation(self._baseline, watch.root, rel),
+                self._queue_diff(
+                    watch,
+                    rel,
+                    old=last.get(rel) or path_state(False, None),
+                    new=scanned.get(rel) or path_state(False, None),
                 )
             self._last_seen[str(watch.root)] = scanned
+
+    def _queue_diff(self, watch: WatchRoot, rel: str, *, old: PathState, new: PathState) -> None:
+        """Queue one path of *watch* whose scanned state *new* differs from last seen *old*.
+
+        Args:
+            watch: Hub or replica the path was scanned on.
+            rel: Path relative to the watch root.
+            old: State at the last scan.
+            new: State at this scan.
+        """
+        if state_equal(old, new):
+            return
+        if _path_under_symlink(watch.root, rel):
+            self._drop_unsnapshotted(watch.root, rel)
+            return
+        kind = _classify(old, new)
+        owner = _owner_hub(watch, rel)
+        if self._is_oos(watch.root, rel):
+            hub_now = scan_path_state(owner, rel)
+            if state_equal(new, hub_now):
+                self._clear_oos(watch.root, rel, owner)
+                return
+            if kind != "delete":
+                return
+        old_present = is_present(old)
+        self._mailbox[(rel, str(watch.root))] = PathChange(
+            rel=rel,
+            source=watch.root,
+            hub=owner,
+            kind=kind,
+            base_present=old_present,
+            base_hash=old.get("hash") if old_present else None,
+            base_gen=get_generation(self._baseline, watch.root, rel),
+        )
+
+    def adopt_replica_items(self, items: list[tuple[Path, str]]) -> None:
+        """Adopt items that only a target holds, as if each had been created on that target.
+
+        The hub receives each item (parent directories included) at generation 1
+        and the item is fanned out to the other targets of its mapping. When
+        several targets hold the same path, the lowest ``(path, target path)``
+        is adopted first. A target whose different bytes lose keeps them and is marked
+        out-of-sync ``stale-base``; a target whose bytes equal the hub result is
+        not. Every target that declares an adopted item gets its git exclude
+        entry. Pairs that no watched target declares are ignored.
+
+        Args:
+            items: ``(target project, item name)`` pairs. The hub must lack
+                the item, and the target must hold it.
+        """
+        absent = path_state(False, None)
+        queued: list[tuple[Path, str]] = []
+        for replica, name in items:
+            watch = next(
+                (w for w in self._watch_roots if not w.is_hub and w.root == replica and name in w.item_names),
+                None,
+            )
+            if watch is None:
+                continue
+            seen = self._last_seen.setdefault(str(replica), {})
+            for rel, new in scan_items(replica, [name]).items():
+                self._queue_diff(watch, rel, old=absent, new=new)
+                seen[rel] = new
+                queued.append((_owner_hub(watch, rel), rel))
+        self.apply()
+        for hub, rel in queued:
+            self._rejoin_equal_replicas(hub, rel, scan_path_state(hub, rel))
+        for name in sorted({name for _replica, name in items}):
+            for root in self._replica_roots(name):
+                _add_git_exclude(root, name)
+
+    def _rebuild_watch_roots(self) -> None:
+        """Recompute mapping units and watch roots from the current mappings."""
+        self._watch_roots = self._item_sets.rebuild(self._projects, self._baseline, self._last_seen)
+
+    def _refresh_pattern_items(self) -> None:
+        """Re-expand item patterns and swap in new watch roots when an item set changed.
+
+        Mappings with no item pattern are never expanded again, so a literal or
+        sync-all config pays nothing here.
+        """
+        fresh = self._item_sets.refreshed(self._baseline, self._last_seen, self._watch_roots)
+        if fresh is None:
+            return
+        old = {str(watch.root): watch.item_names for watch in self._watch_roots}
+        new = {str(watch.root): watch.item_names for watch in fresh}
+        self._log_item_changes(old, new)
+        for root, names in old.items():
+            for name in set(names) - set(new.get(root, ())):
+                self._forget_name_state(root, name)
+        self._watch_roots = fresh
+
+    def _log_item_changes(self, old: dict[str, tuple[str, ...]], new: dict[str, tuple[str, ...]]) -> None:
+        """Print one ``live: items <project> +n -m`` line per managed project whose item set changed."""
+        for unit in self._item_sets.units:
+            root = str(unit.managed_project_path)
+            before = set(old.get(root, ()))
+            after = set(new.get(root, ()))
+            if before != after:
+                print(
+                    f"live: items {unit.managed_project_name} +{len(after - before)} -{len(before - after)}", flush=True
+                )
+
+    def _forget_name_state(self, root: str, name: str) -> None:
+        """Drop per-name runtime state of an item name that left the watch on *root*."""
+        covered = (name,)
+        self._oos = {key for key in self._oos if not (key[0] == root and rel_in_items(key[1], covered))}
+        self._deleted_rels = {
+            key for key in self._deleted_rels if not (key[0] == root and rel_in_items(key[1], covered))
+        }
+        for key in [k for k in self._last_source if k[0] == root and rel_in_items(k[1], covered)]:
+            del self._last_source[key]
+        for key in [k for k in self._mailbox if k[1] == root and rel_in_items(k[0], covered)]:
+            del self._mailbox[key]
+
+    def _sync_pattern_exclude(self, change: PathChange, new_state: PathState) -> None:
+        """Add or strip the git exclude entry of a pattern-yielded item on every target of its mapping.
+
+        The entry is added when the item's own path is first created and
+        removed when its delete is applied. Literal items are not touched.
+        """
+        if not self._item_sets.has_patterns:
+            return
+        present = is_present(new_state)
+        if present and not change.base_present:
+            removing = False
+        elif change.kind == "delete" and not present:
+            removing = True
+        else:
+            return
+        for root in self._item_sets.pattern_target_roots(change.hub, change.rel):
+            _record_exclude(root, change.rel, removing=removing, dry_run=False)
 
     def install_item(self, replica: Path, rel: str, *, dry_run: bool = False) -> ApplyFacts:
         """Named item-add: copy *rel* from *replica* onto the hub, fan out, exclude, gen 0.
@@ -735,7 +859,7 @@ class LiveSync:
         for other in others:
             self._record_item(other, rel, gen=0)
         self._last_source[(str(hub), rel)] = replica
-        self._watch_roots = _build_watch_roots(self._projects)
+        self._rebuild_watch_roots()
         print(f"live: install {rel} gen 0", flush=True)
         return ApplyFacts(excludes=tuple(excludes), fan_out=fan_out, holds=tuple(holds))
 
@@ -941,6 +1065,8 @@ class LiveSync:
             change = self._mailbox.pop(key)
             self._apply_one(change)
             applied.append(change.rel)
+        if applied:
+            self._item_sets.mark_stale()
         return tuple(applied)
 
     def apply_frozen_mismatches(self) -> tuple[str, ...]:
@@ -1036,8 +1162,8 @@ class LiveSync:
         self._baseline = baseline
         self._oos = _oos_from_baseline(baseline)
         self._last_source = {}
-        self._watch_roots = _build_watch_roots(projects)
         self._last_seen = _last_seen_from_baseline(baseline)
+        self._rebuild_watch_roots()
         self._mailbox.clear()
 
     def replace_projects(self, projects: dict[str, ConfigProject]) -> None:
@@ -1051,7 +1177,7 @@ class LiveSync:
             projects: Newly committed mappings.
         """
         self._projects = projects
-        self._watch_roots = _build_watch_roots(projects)
+        self._rebuild_watch_roots()
         allowed = {str(watch.root): watch.item_names for watch in self._watch_roots}
         self._prune_unwatched(allowed)
 
@@ -1143,6 +1269,7 @@ class LiveSync:
             self._drop_rows_under(change.hub, change.rel)
             self._drop_rows_under(change.source, change.rel)
         self._rejoin_equal_replicas(change.hub, change.rel, new_hub)
+        self._sync_pattern_exclude(change, new_hub)
 
     def _source_label(self, change: PathChange) -> str:
         """Name the source replica for a log line: ``hub`` or the target path."""
@@ -1168,6 +1295,7 @@ class LiveSync:
         if change.kind == "symlink":
             self._drop_rows_under(change.hub, change.rel)
         self._rejoin_equal_replicas(change.hub, change.rel, new_hub)
+        self._sync_pattern_exclude(change, new_hub)
 
     def _drop_if_covered(self, change: PathChange) -> bool:
         """Drop *change* when its path is under a symlink. Return whether it did.
@@ -1389,7 +1517,7 @@ class LiveSync:
                 target.resolve() == pending for mapping in project.mappings for target in mapping.targets
             )
             for mapping in project.mappings:
-                if mapping.subpaths is not None and rel not in mapping.subpaths and not project_pending:
+                if mapping.subpaths is not None and not _declares(mapping.subpaths, rel) and not project_pending:
                     continue
                 for target in mapping.targets:
                     resolved = target.resolve()
@@ -1624,7 +1752,7 @@ class LiveSync:
         print(f"Held at {slot.as_posix()}", flush=True)
 
 
-def _owner_hub(watch: _WatchRoot, rel: str) -> Path:
+def _owner_hub(watch: WatchRoot, rel: str) -> Path:
     """Return the managed project that owns *rel* on this watch root.
 
     Args:
@@ -1640,48 +1768,11 @@ def _owner_hub(watch: _WatchRoot, rel: str) -> Path:
     return watch.root
 
 
-def _merge_watch(
-    current: _WatchRoot | None,
-    root: Path,
-    names: tuple[str, ...],
-    is_hub: bool,
-    item_hubs: dict[str, Path],
-) -> _WatchRoot:
-    """Union item names and owners onto one watch root.
-
-    Args:
-        current: Existing watch, or None.
-        root: Directory being watched.
-        names: Item names from one mapping unit.
-        is_hub: True when *root* is a managed project.
-        item_hubs: Item name to hub directory.
-
-    Returns:
-        Combined watch root.
-    """
-    if current is None:
-        return _WatchRoot(root, names, is_hub, dict(item_hubs))
-    merged_names = tuple(sorted(set(current.item_names) | set(names)))
-    merged_hubs = dict(current.item_hubs)
-    merged_hubs.update(item_hubs)
-    return _WatchRoot(root, merged_names, is_hub, merged_hubs)
-
-
-def _build_watch_roots(projects: dict[str, ConfigProject]) -> list[_WatchRoot]:
-    hubs: dict[str, _WatchRoot] = {}
-    replicas: dict[str, _WatchRoot] = {}
-    for unit in translate_config_to_mapping_units(projects):
-        names = tuple(item_names(unit.managed_project_path, unit.subpaths))
-        if not names:
-            continue
-        item_hubs = dict.fromkeys(names, unit.managed_project_path)
-        hub_key = str(unit.managed_project_path)
-        hubs[hub_key] = _merge_watch(hubs.get(hub_key), unit.managed_project_path, names, True, item_hubs)
-        replica_key = str(unit.target_project_path)
-        replicas[replica_key] = _merge_watch(
-            replicas.get(replica_key), unit.target_project_path, names, False, item_hubs
-        )
-    return sorted([*hubs.values(), *replicas.values()], key=lambda watch: str(watch.root))
+def _declares(subpaths: list[str], rel: str) -> bool:
+    """Return whether a selective mapping declares item *rel*: literal equality or a pattern cover."""
+    return any(
+        entry == rel or (item_pattern.is_item_pattern(entry) and item_pattern.covers(entry, rel)) for entry in subpaths
+    )
 
 
 def _is_symlink_state(state: PathState) -> bool:

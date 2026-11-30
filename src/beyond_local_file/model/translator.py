@@ -98,6 +98,7 @@ def translate_config_to_mapping_units(
                         display_name=display_name,
                         mapping_index=mapping_idx,
                         target_index=target_idx,
+                        mapping_targets=tuple(mapping.targets),
                     )
                 )
 

@@ -466,6 +466,28 @@ def test_reload_result_round_trips_through_ipc() -> None:
     assert from_ipc(payload) == result
 
 
+def test_reload_pattern_overlap_witness_round_trips_through_ipc() -> None:
+    """An item-pattern overlap keeps its witness across IPC and renders the suffix."""
+    overlap = ItemOverlap(
+        target=Path("/tmp/alpha"),
+        project_a="lab-app",
+        item_a="module-*/adr",
+        project_b="beta",
+        item_b="module-device/adr",
+        witness="module-device/adr",
+    )
+    result = _reload_result(exit_code=1, problem="overlap", overlaps=(overlap,))
+    payload = to_ipc(result)
+    assert payload["overlaps"] == [
+        ["/tmp/alpha", "lab-app", "module-*/adr", "beta", "module-device/adr", "module-device/adr"]
+    ]
+    assert from_ipc(payload) == result
+    assert render(result) == (
+        "Error: overlapping items on /tmp/alpha: lab-app 'module-*/adr' and beta 'module-device/adr'"
+        " (both match 'module-device/adr')\n"
+    )
+
+
 def test_render_reload_success_is_empty() -> None:
     """A successful reload has no transcript; catch-up progress was streamed."""
     result = _reload_result(affected=("lab-app",))

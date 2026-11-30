@@ -17,8 +17,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlparse
 
+from beyond_local_file import item_pattern
 from beyond_local_file.configuration_set import ConfigurationSet
-from beyond_local_file.discovery import rel_in_items
 from beyond_local_file.held import HeldCopy, held_dir_for
 from beyond_local_file.model.config import ConfigProject, Mapping
 
@@ -719,7 +719,7 @@ def _live_bytes(root: Path, rel: str) -> bytes:
 def _mapping_has_rel(mapping: Mapping, rel: str) -> bool:
     if mapping.subpaths is None:
         return True
-    return rel_in_items(rel, mapping.subpaths)
+    return any(item_pattern.covers(entry, rel) for entry in mapping.subpaths)
 
 
 def _owner(projects: dict[str, ConfigProject], replica: Path, rel: str) -> ConfigProject | None:

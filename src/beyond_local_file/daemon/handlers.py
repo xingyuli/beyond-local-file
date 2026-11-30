@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
 from beyond_local_file.configuration_set import ConfigurationSet
+from beyond_local_file.contribution import pattern_overlap_error, pattern_supply_error
 from beyond_local_file.git_manager import GitExcludeManager
 from beyond_local_file.managed import managed_answer
 from beyond_local_file.model.config import ConfigProject
@@ -158,6 +160,9 @@ def _handle_create(  # noqa: PLR0911 -- each failed resolve returns before the j
     )
     if isinstance(context, FailedResult):
         return to_ipc(context)
+    rejected = _pattern_rejection(config_path, cwd, rel_path, pattern_overlap_error)
+    if rejected is not None:
+        return to_ipc(rejected)
     dry_run = bool(request.get("dry_run"))
     dest_root = context.managed_project_path
     if dest_root is None:
@@ -202,6 +207,9 @@ def _handle_restore(  # noqa: PLR0911 -- each failed resolve returns before the 
     context = _resolve_context(config_path, cwd, rel_path=rel_path)
     if isinstance(context, FailedResult):
         return to_ipc(context)
+    rejected = _pattern_rejection(config_path, cwd, rel_path, pattern_supply_error)
+    if rejected is not None:
+        return to_ipc(rejected)
     dest_root = context.managed_project_path
     if dest_root is None:
         return to_ipc(FailedResult(1, ("Error: managed project path is missing",)))
@@ -252,6 +260,9 @@ def _handle_remove(  # noqa: PLR0911 -- each failed resolve returns before the j
     context = _resolve_context(config_path, cwd, rel_path=rel_path)
     if isinstance(context, FailedResult):
         return to_ipc(context)
+    rejected = _pattern_rejection(config_path, cwd, rel_path, pattern_supply_error)
+    if rejected is not None:
+        return to_ipc(rejected)
     dry_run = bool(request.get("dry_run"))
     operation = RemoveOperation(
         source=source,
@@ -312,6 +323,27 @@ def _resolve_context(
         lines = () if result.message is None else (result.message,)
         return FailedResult(result.exit_code, lines)
     return result
+
+
+def _pattern_rejection(
+    config_path: Path,
+    cwd: Path,
+    rel_path: Path,
+    check: Callable[[dict[str, ConfigProject], Path, str], str | None],
+) -> FailedResult | None:
+    """Refuse a path an item pattern already owns, judged on every contributor of *cwd*.
+
+    Args:
+        config_path: Path to the loaded config file.
+        cwd: Target directory the request came from.
+        rel_path: Requested path relative to *cwd*.
+        check: ``pattern_overlap_error`` for create, ``pattern_supply_error`` for restore and remove.
+
+    Returns:
+        A failed result carrying the rejection, or ``None`` when the path may proceed.
+    """
+    message = check(ConfigurationSet(config_path).projects(), cwd, rel_path.as_posix())
+    return None if message is None else FailedResult(1, (message,))
 
 
 def _try_persist(
@@ -435,7 +467,7 @@ def _persist_live_state(config_path: Path, live: LiveSync, changed_rel: str | No
         projects = ConfigurationSet(config_path).projects()
         save_snapshot(config_path, projects)
         rels = [changed_rel] if changed_rel else None
-        save_baseline(config_path, live.baseline, projects, changed_rels=rels)
+        save_baseline(config_path, live.baseline, projects, changed_rels=rels, mapping_names=live.mapping_item_names())
     elapsed = fields.get("duration_ms")
     if isinstance(elapsed, int):
         note_persist_ms(elapsed)

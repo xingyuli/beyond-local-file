@@ -133,7 +133,12 @@ class WorkerUnit:
             with log_scope("idle", self.name):
                 before = list_oos_and_held(self.live.baseline, self.live.projects)
                 if self.live.tick(reason="idle"):
-                    save_baseline(self.config_path, self.live.baseline, self.live.projects)
+                    save_baseline(
+                        self.config_path,
+                        self.live.baseline,
+                        self.live.projects,
+                        mapping_names=self.live.mapping_item_names(),
+                    )
                     emit_desktop_notices(
                         project=self.name,
                         before=before,

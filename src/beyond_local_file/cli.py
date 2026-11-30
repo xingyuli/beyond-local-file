@@ -16,7 +16,7 @@ import click
 from . import __version__
 from .completion import complete_project_names
 from .configuration_set import ConfigError, ConfigurationSet, configuration_set_for_shell
-from .contribution import contribution_owner, projects_targeting
+from .contribution import contribution_owner, pattern_overlap_error, projects_targeting
 from .daemon.client import call_daemon, call_managed, shell_wants_screen
 from .daemon.screen import ScreenSkip, hub_choice_question
 from .managed import MANAGED_SCHEMA
@@ -379,17 +379,28 @@ def _choose_create_project(ctx: click.Context, cwd: Path, path: str) -> tuple[st
     matches = projects_targeting(projects, cwd)
     if not matches:
         return None, None
+    rel = _relative_to_cwd(cwd, path)
+    overlap = None if rel is None else pattern_overlap_error(projects, cwd, rel)
+    if overlap is not None:
+        click.echo(overlap)
+        ctx.exit(1)
     if len(matches) == 1:
         return matches[0].managed_project_name, None
-    source = Path(path).resolve()
-    rel = source.relative_to(cwd).as_posix()
-    owner = contribution_owner(projects, cwd, rel)
+    owner = None if rel is None else contribution_owner(projects, cwd, rel)
     if owner is not None:
         return owner.managed_project_name, None
     names = [project.managed_project_name for project in matches]
     if shell_wants_screen():
         return None, names
     return _interview_or_exit(ctx, names)
+
+
+def _relative_to_cwd(cwd: Path, path: str) -> str | None:
+    """Return the resolved *path* relative to *cwd* in posix form, or ``None`` when it is not under *cwd*."""
+    try:
+        return Path(path).resolve().relative_to(cwd).as_posix()
+    except ValueError:
+        return None
 
 
 def _interview_or_exit(ctx: click.Context, names: list[str]) -> tuple[str | None, list[str] | None]:

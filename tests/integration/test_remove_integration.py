@@ -648,7 +648,9 @@ def test_remove_force_dry_run_writes_nothing(
     assert leftover.read_bytes() == before["alpha"]
     assert config_path.read_bytes() == before["config"]
     assert exclude_file.read_bytes() == before["exclude"]
-    assert (hub / "notes.md").exists() is False
+    # Fresh catch-up adopts a declared item that only the target has (ADR 0040), so the hub copy
+    # exists before the dry-run; the dry-run must leave it in place.
+    assert (hub / "notes.md").read_bytes() == before["alpha"]
 
 
 def test_remove_force_refuses_a_path_that_is_not_the_declared_item(
