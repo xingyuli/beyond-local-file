@@ -11,12 +11,27 @@ from typing import Any
 
 import click
 
-from .ipc import ProgressCallback, Request, RequestSession, Response, open_request_session, send_request
+from .ipc import (
+    PatternAddPhase,
+    ProgressCallback,
+    Request,
+    RequestSession,
+    Response,
+    open_request_session,
+    send_request,
+)
 from .process import is_running, port_path
 from .screen import ScreenQuestion, ScreenSkip, run_shell_screen
 
 DAEMON_DOWN_HINT = "Error: daemon is not running. Start it with: blf daemon start"
 DAEMON_RUNNING_HINT = "Error: daemon is running. Stop it with: blf daemon stop"
+
+DRY_RUN_NOTICE = "(dry run, nothing written)"
+NOTHING_CHANGED = "Nothing changed."
+NO_TERMINAL_ERROR = (
+    "Error: the pattern would adopt items that are not declared today, "
+    f"and there is no terminal to confirm them. {NOTHING_CHANGED}"
+)
 
 _CONNECT_RETRY_S = 30.0
 _POLL_S = 0.05
@@ -123,6 +138,89 @@ def call_managed(config_path: Path, path: Path) -> int:
         return 1
     click.echo(json.dumps(document, indent=2))
     return 0
+
+
+def call_pattern_add(
+    config_path: Path, request: dict[str, Any], *, dry_run: bool, can_prompt: Callable[[], bool]
+) -> int:
+    """Send a ``pattern_add`` plan request, print the plan, and commit it unless this is a dry run.
+
+    Neither phase prompts through the daemon or opens the shell screen, so both are plain
+    requests like ``managed``.
+
+    Args:
+        config_path: Path to the loaded config file.
+        request: The ``pattern_add`` plan request.
+        dry_run: Whether to close the plan with the dry-run notice and send no commit.
+        can_prompt: Whether the shell can ask a question, asked only when the plan has extras.
+
+    Returns:
+        The exit code the daemon answered with, or 1 when the daemon is not accepting requests.
+    """
+    from beyond_local_file.operations.result import PatternAddOutcome  # noqa: PLC0415 -- avoids an import cycle
+
+    plan = _send_pattern_add(config_path, request)
+    if plan is None:
+        return 1
+    click.echo(_pattern_add_text(plan), nl=False)
+    if plan.get("outcome") != PatternAddOutcome.PLAN:
+        return int(plan["exit_code"])
+    if dry_run:
+        click.echo(f"\n{DRY_RUN_NOTICE}")
+        return int(plan["exit_code"])
+    return _commit_pattern_add(config_path, request, plan, can_prompt)
+
+
+def _send_pattern_add(config_path: Path, request: dict[str, Any]) -> Response | None:
+    """Send one ``pattern_add`` request; print the daemon-down hint and return ``None`` when it is unreachable."""
+    try:
+        return send_when_up(config_path, request)
+    except OSError:
+        click.echo(DAEMON_DOWN_HINT)
+        return None
+
+
+def _pattern_add_text(response: Response) -> str:
+    """Render a ``pattern_add`` response the way the shell prints it."""
+    from beyond_local_file.operations.result import payload_text  # noqa: PLC0415 -- avoids an import cycle
+
+    return payload_text(response)
+
+
+def _confirm_apply() -> bool:
+    """Ask whether to apply the plan; Ctrl-C and end of input count as no."""
+    click.echo()
+    try:
+        return click.confirm("Apply?", default=False)
+    except click.Abort:
+        click.echo()
+        return False
+
+
+def _confirmed_by_user(can_prompt: Callable[[], bool]) -> bool:
+    """Ask the user to confirm the extras, and say why nothing is applied when the answer is no."""
+    if not can_prompt():
+        click.echo(f"\n{NO_TERMINAL_ERROR}")
+        return False
+    if _confirm_apply():
+        return True
+    click.echo(NOTHING_CHANGED)
+    return False
+
+
+def _commit_pattern_add(
+    config_path: Path, request: dict[str, Any], plan: Response, can_prompt: Callable[[], bool]
+) -> int:
+    """Send the commit for a plan and print what it did."""
+    if plan["extras"] and not _confirmed_by_user(can_prompt):
+        return 1
+    commit = {**request, "phase": PatternAddPhase.COMMIT, "confirmed_extras": [name for name, _roots in plan["extras"]]}
+    response = _send_pattern_add(config_path, commit)
+    if response is None:
+        return 1
+    click.echo()
+    click.echo(_pattern_add_text(response), nl=False)
+    return int(response["exit_code"])
 
 
 def _wants_shell_screen(request: dict[str, Any]) -> bool:

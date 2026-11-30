@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -120,19 +121,76 @@ class ReloadResult:
     missing_hubs: tuple[str, ...]
 
 
-type OpResult = FailedResult | CheckResult | CreateResult | RestoreResult | RemoveResult | ReloadResult
+class PatternAddOutcome(StrEnum):
+    """What a ``pattern_add`` request ended with; the value is the IPC string.
+
+    Attributes:
+        PLAN: The plan phase found a mapping to rewrite and wrote nothing.
+        DECLARED: A mapping on the target already lists the pattern.
+        REFUSED: The request was refused; ``errors`` holds the text.
+        APPLIED: The commit phase rewrote the mapping and adopted the confirmed extras.
+    """
+
+    PLAN = "plan"
+    DECLARED = "declared"
+    REFUSED = "refused"
+    APPLIED = "applied"
+
+
+@dataclass(frozen=True)
+class PatternAddResult:
+    """Answer to one ``pattern_add`` phase, ready to render or send over IPC.
+
+    Attributes:
+        exit_code: Process status the shell returns.
+        outcome: What the request ended with.
+        errors: Refusal text lines for ``REFUSED``. For ``APPLIED`` only a warning that
+            saving the daemon's state failed.
+        project_name: Managed project that owns the pattern, empty when refused.
+        config_path: Mapping yaml that defines the owning managed project.
+        targets: Target roots of the owning mapping.
+        pattern: The item pattern as typed.
+        consumed: Literal entries the pattern replaces, in declared order.
+        absent: Consumed entries found on neither the hub nor any target.
+        extras: Items the pattern newly matches, as ``(name, roots that hold it)``.
+        adopted: ``APPLIED`` only: each adopted extra as ``(item name, whether the hub received it,
+            number of targets it was copied to)``.
+        git_excludes: ``APPLIED`` only: ``(item name, target root)`` for each git exclude entry added.
+    """
+
+    exit_code: int
+    outcome: PatternAddOutcome
+    errors: tuple[str, ...] = ()
+    project_name: str = ""
+    config_path: str = ""
+    targets: tuple[str, ...] = ()
+    pattern: str = ""
+    consumed: tuple[str, ...] = ()
+    absent: tuple[str, ...] = ()
+    extras: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    adopted: tuple[tuple[str, bool, int], ...] = ()
+    git_excludes: tuple[tuple[str, str], ...] = ()
+
+
+type OpResult = (
+    FailedResult | CheckResult | CreateResult | RestoreResult | RemoveResult | ReloadResult | PatternAddResult
+)
 
 _CHECK_SKIPS = frozenset({"missing_project", "missing_target"})
 _GIT_EXCLUDE_ACTIONS = frozenset({"added", "exists"})
 _RESTORE_GIT_STATUSES = frozenset({"removed", "not_found"})
 _OVERLAP_ROW_LENGTH = 5  # target, project_a, item_a, project_b, item_b; an optional witness may follow
+_EXTRA_ROW_LENGTH = 2  # name, roots that hold it
+_ADOPTED_ROW_LENGTH = 3  # name, copied to the hub, target count
 _REMOVE_ARTIFACT_KINDS = frozenset({"copy", "symlink"})
 _REMOVE_CONFIG_STATUSES = frozenset({"updated", "skipped", "repair"})
 _RELOAD_PROBLEMS = frozenset({"snapshot_missing", "overlap", "missing_hub", "unconfirmed"})
-_KIND_ENVELOPES = frozenset({"failed", "check", "create", "restore", "remove", "reload"})
+_COLUMN_GAP = 3
+_ABSENT_NOTE = "absent everywhere, no longer declared"
+_KIND_ENVELOPES = frozenset({"failed", "check", "create", "restore", "remove", "reload", "pattern_add"})
 
 
-def to_ipc(result: OpResult) -> dict[str, Any]:
+def to_ipc(result: OpResult) -> dict[str, Any]:  # noqa: PLR0911 -- one branch per result type
     """Return the IPC payload for *result*.
 
     Args:
@@ -151,6 +209,8 @@ def to_ipc(result: OpResult) -> dict[str, Any]:
         return _remove_to_ipc(result)
     if isinstance(result, ReloadResult):
         return _reload_to_ipc(result)
+    if isinstance(result, PatternAddResult):
+        return _pattern_add_to_ipc(result)
     return {
         "exit_code": result.exit_code,
         "kind": "failed",
@@ -158,14 +218,14 @@ def to_ipc(result: OpResult) -> dict[str, Any]:
     }
 
 
-def from_ipc(payload: dict[str, Any]) -> OpResult:
+def from_ipc(payload: dict[str, Any]) -> OpResult:  # noqa: PLR0911 -- one branch per result type
     """Return the operation result carried in *payload*.
 
     Args:
         payload: Daemon IPC response.
 
     Returns:
-        The failed, check, create, restore, remove, or reload result matching ``kind``.
+        The failed, check, create, restore, remove, reload, or pattern_add result matching ``kind``.
 
     Raises:
         ValueError: If *payload* is not a known operation result.
@@ -181,6 +241,8 @@ def from_ipc(payload: dict[str, Any]) -> OpResult:
         return _remove_from_ipc(payload)
     if kind == "reload":
         return _reload_from_ipc(payload)
+    if kind == "pattern_add":
+        return _pattern_add_from_ipc(payload)
     if kind != "failed":
         raise ValueError("expected failed operation result")
     raw_lines = payload.get("lines", ())
@@ -192,7 +254,7 @@ def from_ipc(payload: dict[str, Any]) -> OpResult:
     return FailedResult(raw_code, tuple(str(line) for line in raw_lines))
 
 
-def render(result: OpResult) -> str:
+def render(result: OpResult) -> str:  # noqa: PLR0911 -- one branch per result type
     """Return the shell transcript for *result*.
 
     Args:
@@ -211,6 +273,8 @@ def render(result: OpResult) -> str:
         return _render_remove(result)
     if isinstance(result, ReloadResult):
         return _render_reload(result)
+    if isinstance(result, PatternAddResult):
+        return _render_pattern_add(result)
     return "" if not result.lines else "\n".join(result.lines) + "\n"
 
 
@@ -851,3 +915,172 @@ def _render_reload(result: ReloadResult) -> str:
     if not lines:
         return ""
     return "\n".join(lines) + "\n"
+
+
+def _render_pattern_add(result: PatternAddResult) -> str:
+    if result.outcome is PatternAddOutcome.REFUSED:
+        return "".join(f"{line}\n" for line in result.errors)
+    if result.outcome is PatternAddOutcome.DECLARED:
+        return f"{result.pattern} is already declared in {result.project_name}, nothing to add.\n"
+    if result.outcome is PatternAddOutcome.APPLIED:
+        return _render_pattern_add_applied(result)
+    return _render_pattern_add_plan(result)
+
+
+def _render_pattern_add_applied(result: PatternAddResult) -> str:
+    entries = _counted(len(result.consumed), "entry", "entries")
+    lines = [
+        f"Added {result.pattern} to {result.config_path}, replacing {entries}",
+        *_adopted_lines(result),
+        *_git_exclude_lines(result),
+        *result.errors,
+    ]
+    return "".join(f"{line}\n" for line in lines)
+
+
+def _adopted_lines(result: PatternAddResult) -> list[str]:
+    return [_adopted_line(name, copied_to_hub, count) for name, copied_to_hub, count in result.adopted]
+
+
+def _adopted_line(name: str, copied_to_hub: bool, target_count: int) -> str:
+    steps = []
+    if copied_to_hub:
+        steps.append("copied to the hub")
+    if target_count:
+        steps.append(f"fanned out to {_counted(target_count, 'target', 'targets')}")
+    return f"Adopted {name}: {', '.join(steps)}" if steps else f"Adopted {name}"
+
+
+def _git_exclude_lines(result: PatternAddResult) -> list[str]:
+    return [
+        f"git exclude +{name} on {_counted(len(roots), 'target', 'targets')}"
+        for name, roots in _roots_by_name(result.git_excludes).items()
+    ]
+
+
+def _roots_by_name(pairs: tuple[tuple[str, str], ...]) -> dict[str, list[str]]:
+    roots: dict[str, list[str]] = {}
+    for name, root in pairs:
+        roots.setdefault(name, []).append(root)
+    return roots
+
+
+def _render_pattern_add_plan(result: PatternAddResult) -> str:
+    config_name = Path(result.config_path).name
+    lines = [
+        f"{result.project_name}  ({config_name}, mapping → {', '.join(result.targets)})",
+        "",
+        f"Replace {_counted(len(result.consumed), 'entry', 'entries')} with {result.pattern}:",
+        *_consumed_lines(result),
+        *_extras_lines(result),
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _consumed_lines(result: PatternAddResult) -> list[str]:
+    width = max(len(entry) for entry in result.consumed) + _COLUMN_GAP
+    return [
+        f"  {entry.ljust(width)}{_ABSENT_NOTE}" if entry in result.absent else f"  {entry}" for entry in result.consumed
+    ]
+
+
+def _extras_lines(result: PatternAddResult) -> list[str]:
+    if not result.extras:
+        return []
+    width = max(len(name) for name, _ in result.extras) + _COLUMN_GAP
+    rows = [f"  {name.ljust(width)}on {', '.join(found_on)}" for name, found_on in result.extras]
+    return ["", _extras_heading(len(result.extras)), *rows]
+
+
+def _extras_heading(count: int) -> str:
+    if count == 1:
+        return "The pattern also matches 1 item that is not declared today. It will be adopted:"
+    return f"The pattern also matches {count} items that are not declared today. They will be adopted:"
+
+
+def _counted(count: int, singular: str, plural: str) -> str:
+    return f"{count} {singular if count == 1 else plural}"
+
+
+def _pattern_add_to_ipc(result: PatternAddResult) -> dict[str, Any]:
+    return {
+        "absent": list(result.absent),
+        "adopted": [list(pair) for pair in result.adopted],
+        "config_path": result.config_path,
+        "consumed": list(result.consumed),
+        "errors": list(result.errors),
+        "exit_code": result.exit_code,
+        "extras": [[name, list(found_on)] for name, found_on in result.extras],
+        "git_excludes": [list(pair) for pair in result.git_excludes],
+        "kind": "pattern_add",
+        "outcome": result.outcome.value,
+        "pattern": result.pattern,
+        "project_name": result.project_name,
+        "targets": list(result.targets),
+    }
+
+
+def _pattern_add_from_ipc(payload: dict[str, Any]) -> PatternAddResult:
+    raw_code = payload.get("exit_code", 0)
+    if not isinstance(raw_code, int):
+        raise ValueError("pattern_add operation result needs an exit_code")
+    return PatternAddResult(
+        exit_code=raw_code,
+        outcome=PatternAddOutcome(payload.get("outcome")),
+        errors=_str_tuple(payload.get("errors"), "errors"),
+        project_name=str(payload.get("project_name") or ""),
+        config_path=str(payload.get("config_path") or ""),
+        targets=_str_tuple(payload.get("targets"), "targets"),
+        pattern=str(payload.get("pattern") or ""),
+        consumed=_str_tuple(payload.get("consumed"), "consumed"),
+        absent=_str_tuple(payload.get("absent"), "absent"),
+        extras=_extras_from_ipc(payload.get("extras")),
+        adopted=_adopted_from_ipc(payload.get("adopted")),
+        git_excludes=_name_root_pairs_from_ipc(payload.get("git_excludes")),
+    )
+
+
+def _extras_from_ipc(raw: object) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list | tuple):
+        raise ValueError("pattern_add extras must be a list")
+    extras: list[tuple[str, tuple[str, ...]]] = []
+    for item in raw:
+        if not isinstance(item, list | tuple) or len(item) != _EXTRA_ROW_LENGTH:
+            raise ValueError("pattern_add extra must have a name and the roots that hold it")
+        name, found_on = item
+        extras.append((str(name), _str_tuple(found_on, "extra roots")))
+    return tuple(extras)
+
+
+def _adopted_from_ipc(raw: object) -> tuple[tuple[str, bool, int], ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list | tuple):
+        raise ValueError("pattern_add adopted must be a list")
+    adopted: list[tuple[str, bool, int]] = []
+    for item in raw:
+        if not _is_adopted_row(item):
+            raise ValueError("pattern_add adopted row must have a name, a hub flag and a target count")
+        adopted.append((str(item[0]), item[1], item[2]))
+    return tuple(adopted)
+
+
+def _is_adopted_row(item: object) -> bool:
+    if not isinstance(item, list | tuple) or len(item) != _ADOPTED_ROW_LENGTH:
+        return False
+    return isinstance(item[1], bool) and isinstance(item[2], int)
+
+
+def _name_root_pairs_from_ipc(raw: object) -> tuple[tuple[str, str], ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list | tuple):
+        raise ValueError("pattern_add git_excludes must be a list")
+    pairs: list[tuple[str, str]] = []
+    for item in raw:
+        if not isinstance(item, list | tuple) or len(item) != _EXTRA_ROW_LENGTH:
+            raise ValueError("pattern_add git_excludes row must have a name and a target root")
+        pairs.append((str(item[0]), str(item[1])))
+    return tuple(pairs)

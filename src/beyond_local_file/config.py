@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import json
+from collections.abc import Callable, Sequence
 from functools import wraps
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -13,7 +14,7 @@ from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap, CommentedSeq
 
 from .file_locks import locked_path
-from .item_pattern import validate_entry
+from .item_pattern import is_item_pattern, validate_entry
 from .model.config import ConfigProject, Mapping
 
 
@@ -29,12 +30,78 @@ def _locked_config(func: Callable[..., object]) -> Callable[..., object]:
 _KEY_TARGET = "target"
 _KEY_SUBPATH = "subpath"
 _KEY_COPY = "copy"
+_ITEM_INDENT_STEP = "  "
 
 
 class ConfigError(Exception):
     """Error related to configuration loading or validation."""
 
     pass
+
+
+def flow_style_subpath_error(project_name: str, mapping_index: int) -> ConfigError:
+    """Build the error for a flow-style ``subpath`` list that cannot be spliced line by line.
+
+    Args:
+        project_name: Managed project whose mapping holds the list.
+        mapping_index: Zero-based index of that mapping in the project's mappings.
+
+    Returns:
+        A ``ConfigError`` asking the user to rewrite the list as a block list.
+    """
+    return ConfigError(
+        f"Error: the subpath of project '{project_name}' mapping {mapping_index + 1} is a flow-style list. "
+        "Rewrite it as a block list, then run the command again."
+    )
+
+
+def _with_line_inserted(before: list[str], new_line: str, after: list[str]) -> list[str]:
+    """Return *before*, *new_line* and *after* as file lines.
+
+    When nothing follows and the last line before has no line ending, that line
+    gets one and *new_line* is left without, so the file still ends without a
+    final newline.
+
+    Args:
+        before: Lines that stay above the new line.
+        new_line: The new line, without its line ending.
+        after: Lines that stay below the new line.
+
+    Returns:
+        The joined file lines.
+    """
+    if after or not before or before[-1].endswith("\n"):
+        return [*before, f"{new_line}\n", *after]
+    return [*before[:-1], f"{before[-1]}\n", new_line]
+
+
+def _is_comment_or_blank(line: str) -> bool:
+    """Return whether *line* is blank or holds only a comment."""
+    stripped = line.strip()
+    return not stripped or stripped.startswith("#")
+
+
+def _entry_name(entry: object) -> object:
+    """Return the path a subpath entry names: the string itself or a path-dict's ``path``."""
+    return entry.get("path") if isinstance(entry, dict) else entry
+
+
+def _reads_back_as_plain(text: str) -> bool:
+    """Return whether *text* written as a plain block-list item reads back as the same string."""
+    try:
+        return yaml.safe_load(f"- {text}\n") == [text]
+    except yaml.YAMLError:
+        return False
+
+
+def _pattern_scalar(pattern: str) -> str:
+    """Return *pattern* as a YAML scalar: plain when it reads back unchanged, else double-quoted.
+
+    A leading ``*`` reads as an alias, so ``*/adr`` comes back quoted.
+    """
+    if _reads_back_as_plain(pattern):
+        return pattern
+    return json.dumps(pattern, ensure_ascii=False)
 
 
 def _unsupported_copy_option(project_name: str, mapping_index: int) -> ConfigError:
@@ -623,7 +690,7 @@ class ConfigUpdater:
 
         return None
 
-    def _removal_lines_for_mapping(  # noqa: PLR0912 -- scalar and sequence YAML forms need distinct source-range handling
+    def _removal_lines_for_mapping(
         self,
         mapping: CommentedMap,
         entry_name: str,
@@ -668,58 +735,68 @@ class ConfigUpdater:
                 return None
             return key_line_0based, key_line_0based + 1, True, key_indent, key_line_0based
 
-        # Find the index of the matching entry.
-        index_to_remove = None
-        for i, entry in enumerate(subpath_list):
-            if isinstance(entry, str) and entry == entry_name:
-                index_to_remove = i
-                break
-            if isinstance(entry, dict) and entry.get("path") == entry_name:
-                index_to_remove = i
-                break
-
+        index_to_remove = self._find_entry_index(subpath_list, entry_name)
         if index_to_remove is None:
             return None
 
-        # 0-based source line of the entry to remove.
-        delete_start = subpath_list.lc.data[index_to_remove][0]
-
+        delete_start, delete_end = self._entry_line_range(subpath_list, index_to_remove, source_lines)
         becomes_empty = len(subpath_list) == 1
 
         # Key indent and source position were calculated before scalar/list
         # handling so both representations preserve their original indentation.
-
-        # Determine delete_end: the line immediately after this entry's last
-        # source line.
-        #
-        # For a non-last entry: the next entry's lc.data gives its start line.
-        # For the last entry we scan forward from delete_start + 1 to find the
-        # first line whose indentation is <= the entry's indent (the ``- ``
-        # prefix), which marks the start of the next sibling.  This correctly
-        # handles both single-line (plain string) and multi-line (path-dict)
-        # entries without needing to know the entry type upfront.
-        if index_to_remove < len(subpath_list) - 1:
-            delete_end = subpath_list.lc.data[index_to_remove + 1][0]
-        else:
-            # Last entry: scan forward to find where this entry's indented
-            # block ends.  The entry line starts with ``    - `` (entry_indent
-            # spaces then ``-``).  Any subsequent line with indentation <=
-            # entry_indent that is non-blank belongs to an outer scope.
-            entry_indent = len(source_lines[delete_start]) - len(source_lines[delete_start].lstrip())
-            delete_end = delete_start + 1
-            while delete_end < len(source_lines):
-                line = source_lines[delete_end]
-                stripped = line.lstrip()
-                if not stripped:
-                    # Blank line — belongs to outer scope, stop here.
-                    break
-                line_indent = len(line) - len(stripped)
-                if line_indent <= entry_indent:
-                    # Back to same or outer indent — stop here.
-                    break
-                delete_end += 1
-
         return delete_start, delete_end, becomes_empty, key_indent, key_line_0based
+
+    @staticmethod
+    def _find_entry_index(subpath_list: CommentedSeq, entry_name: str) -> int | None:
+        """Return the index of the entry named *entry_name* in a block subpath list.
+
+        An entry is either a plain string or a path-dict (``{path: ...}``).
+
+        Args:
+            subpath_list: Round-trip subpath sequence.
+            entry_name: Exact entry name to find.
+
+        Returns:
+            Index of the first matching entry, or ``None`` when absent.
+        """
+        for i, entry in enumerate(subpath_list):
+            if _entry_name(entry) == entry_name:
+                return i
+        return None
+
+    @staticmethod
+    def _entry_line_range(subpath_list: CommentedSeq, index: int, source_lines: list[str]) -> tuple[int, int]:
+        """Return the source line range ``[start, end)`` of one subpath entry.
+
+        For a non-last entry the range ends where the next entry starts.  For
+        the last entry we scan forward from ``start + 1`` to the first line
+        whose indentation is <= the entry's indent (the ``- `` prefix) or that
+        is blank, which marks the start of the next sibling.  This handles
+        both single-line (plain string) and multi-line (path-dict) entries
+        without knowing the entry type upfront.
+
+        Args:
+            subpath_list: Round-trip subpath sequence (``lc`` data available).
+            index: Index of the entry in *subpath_list*.
+            source_lines: The config file's lines, line endings kept.
+
+        Returns:
+            ``(start, end)``, 0-based; *end* is exclusive.
+        """
+        start = subpath_list.lc.data[index][0]
+        if index < len(subpath_list) - 1:
+            return start, subpath_list.lc.data[index + 1][0]
+        entry_indent = len(source_lines[start]) - len(source_lines[start].lstrip())
+        end = start + 1
+        while end < len(source_lines):
+            line = source_lines[end]
+            stripped = line.lstrip()
+            if not stripped:
+                break
+            if len(line) - len(stripped) <= entry_indent:
+                break
+            end += 1
+        return start, end
 
     @_locked_config
     def remove_subpath_entries(
@@ -797,6 +874,226 @@ class ConfigUpdater:
             if removal is not None:
                 removals.append(removal)
         return removals
+
+    def _selective_mapping(self, value: str | CommentedMap | CommentedSeq, mapping_index: int) -> CommentedMap | None:
+        """Return the *mapping_index*-th mapping when it has a scalar or list ``subpath``.
+
+        Args:
+            value: Raw round-trip YAML value of one project, or ``None``.
+            mapping_index: 0-based position of the mapping in the project.
+
+        Returns:
+            The mapping, or ``None`` for a missing project or index, a string
+            mapping, or a sync-all mapping (no ``subpath`` key).
+        """
+        mappings = self._mappings_of(value)
+        if not 0 <= mapping_index < len(mappings):
+            return None
+        mapping = mappings[mapping_index]
+        if not isinstance(mapping, dict) or not isinstance(mapping.get(_KEY_SUBPATH), str | CommentedSeq):
+            return None
+        return mapping
+
+    def _holds_all(self, subpath: str | CommentedSeq, consumed: Sequence[str]) -> bool:
+        """Return whether *consumed* is non-empty and every entry is in *subpath*.
+
+        Args:
+            subpath: A scalar ``subpath`` value or its round-trip sequence.
+            consumed: Entries a pattern would replace.
+
+        Returns:
+            ``True`` when each consumed entry is declared in *subpath*.
+        """
+        if not consumed:
+            return False
+        if isinstance(subpath, str):
+            return all(entry == subpath for entry in consumed)
+        return all(self._find_entry_index(subpath, entry) is not None for entry in consumed)
+
+    @staticmethod
+    def _mappings_of(value: str | CommentedMap | CommentedSeq) -> list[str | CommentedMap]:
+        """Return a project's mappings in the order ``Config`` indexes them.
+
+        A dict with a ``target`` key is one mapping.  In a list, a string item
+        and a dict item with a ``target`` key are mappings; anything else is
+        skipped, exactly as ``Config._build_config_project`` does, so a plan's
+        ``mapping_index`` addresses the same mapping here.
+
+        Args:
+            value: Raw round-trip YAML value of one project.
+
+        Returns:
+            The project's mappings; string mappings carry no ``subpath``.
+        """
+        if isinstance(value, dict) and _KEY_TARGET in value:
+            return [value]
+        if isinstance(value, list):
+            return [item for item in value if isinstance(item, str) or (isinstance(item, dict) and _KEY_TARGET in item)]
+        return []
+
+    def _own_line_range(self, subpath_list: CommentedSeq, index: int, source_lines: list[str]) -> tuple[int, int]:
+        """Return the source lines that belong to one entry alone.
+
+        Like ``_entry_line_range``, but the full-line comments and blank lines
+        that trail the entry (they sit above the next entry or section) are
+        left out, so deleting the range never removes them.
+
+        Args:
+            subpath_list: Round-trip block subpath sequence.
+            index: Index of the entry in *subpath_list*.
+            source_lines: The config file's lines, line endings kept.
+
+        Returns:
+            ``(start, end)``, 0-based; *end* is exclusive and always after *start*.
+        """
+        start, end = self._entry_line_range(subpath_list, index, source_lines)
+        while end - 1 > start and _is_comment_or_blank(source_lines[end - 1]):
+            end -= 1
+        return start, end
+
+    def _pattern_insert_line(self, subpath_list: CommentedSeq, source_lines: list[str]) -> int:
+        """Return the 0-based line before which a new item pattern is written.
+
+        The pattern goes after the last item pattern already in the list, or
+        before the first entry when the list has none.
+
+        Args:
+            subpath_list: Round-trip block subpath sequence.
+            source_lines: The config file's lines, line endings kept.
+
+        Returns:
+            Index of the line the new entry is inserted before.
+        """
+        last_pattern = next(
+            (
+                index
+                for index in reversed(range(len(subpath_list)))
+                if is_item_pattern(str(_entry_name(subpath_list[index])))
+            ),
+            None,
+        )
+        if last_pattern is None:
+            return subpath_list.lc.data[0][0]
+        return self._own_line_range(subpath_list, last_pattern, source_lines)[1]
+
+    def has_flow_style_subpath(self, project_name: str, mapping_index: int) -> bool:
+        """Return whether a mapping's ``subpath`` is a flow-style list, writing nothing.
+
+        Args:
+            project_name: Project key as it appears in the config file.
+            mapping_index: 0-based position of the mapping in the project.
+
+        Returns:
+            ``True`` for ``subpath: [a, b]``.  ``False`` for a block list, a
+            scalar, or a project, mapping or ``subpath`` key that does not exist.
+        """
+        data = self._yaml.load(self._config_path)
+        mapping = self._selective_mapping(data.get(project_name), mapping_index)
+        if mapping is None or isinstance(mapping[_KEY_SUBPATH], str):
+            return False
+        return bool(mapping[_KEY_SUBPATH].fa.flow_style())
+
+    @_locked_config
+    def add_item_pattern(
+        self,
+        project_name: str,
+        mapping_index: int,
+        pattern: str,
+        consumed: Sequence[str],
+    ) -> bool:
+        """Replace the *consumed* literal entries of one mapping with *pattern*.
+
+        Edits only the *mapping_index*-th mapping of *project_name*, as a raw
+        text splice in one atomic write, so every other byte of the file is
+        preserved.  The consumed lines are deleted and the pattern is inserted
+        after the last item pattern already in the list, or as the first entry
+        when there is none.  No other entry moves.  A scalar ``subpath`` becomes
+        a block list holding the pattern.
+
+        Args:
+            project_name: Project key as it appears in the config file.
+            mapping_index: 0-based position of the mapping in the project.
+            pattern: Item pattern to declare (contains ``*``).
+            consumed: Literal entries the pattern replaces.
+
+        Returns:
+            ``True`` when the file was written.  ``False``, with nothing
+            written, when the project, the mapping or its ``subpath`` key is
+            missing, *consumed* is empty, or a consumed entry is not in the
+            subpath list.
+
+        Raises:
+            ConfigError: If the subpath list is flow-style (``[a, b]``).
+            OSError: If the single atomic configuration replacement fails.
+        """
+        data = self._yaml.load(self._config_path)
+        mapping = self._selective_mapping(data.get(project_name), mapping_index)
+        if mapping is None or not self._holds_all(mapping[_KEY_SUBPATH], consumed):
+            return False
+        subpath_list = mapping[_KEY_SUBPATH]
+        source_lines = self._config_path.read_text(encoding="utf-8").splitlines(keepends=True)
+
+        if isinstance(subpath_list, str):
+            new_lines = self._scalar_subpath_as_pattern_list(mapping, pattern, source_lines)
+        elif subpath_list.fa.flow_style():
+            raise flow_style_subpath_error(project_name, mapping_index)
+        else:
+            new_lines = self._splice_pattern(subpath_list, pattern, consumed, source_lines)
+
+        self._write_atomically("".join(new_lines))
+        return True
+
+    @staticmethod
+    def _scalar_subpath_as_pattern_list(mapping: CommentedMap, pattern: str, source_lines: list[str]) -> list[str]:
+        """Rewrite a scalar ``subpath: entry`` line as a block list holding *pattern*.
+
+        Args:
+            mapping: Round-trip mapping whose ``subpath`` is a scalar.
+            pattern: Item pattern to write.
+            source_lines: The config file's lines, line endings kept.
+
+        Returns:
+            The new file lines; the key line, and any trailing comment on it,
+            is replaced by the key and one list item two columns deeper.
+        """
+        key_line = mapping.lc.key(_KEY_SUBPATH)[0]
+        key_indent = " " * (len(source_lines[key_line]) - len(source_lines[key_line].lstrip()))
+        replacement = [
+            f"{key_indent}{_KEY_SUBPATH}:\n",
+            f"{key_indent}{_ITEM_INDENT_STEP}- {_pattern_scalar(pattern)}\n",
+        ]
+        return [*source_lines[:key_line], *replacement, *source_lines[key_line + 1 :]]
+
+    def _splice_pattern(
+        self,
+        subpath_list: CommentedSeq,
+        pattern: str,
+        consumed: Sequence[str],
+        source_lines: list[str],
+    ) -> list[str]:
+        """Delete the consumed entries' lines and insert *pattern* in a block list.
+
+        Args:
+            subpath_list: Round-trip block subpath sequence.
+            pattern: Item pattern to write.
+            consumed: Literal entries to delete.
+            source_lines: The config file's lines, line endings kept.
+
+        Returns:
+            The new file lines.
+        """
+        deleted: set[int] = set()
+        for entry in consumed:
+            index = self._find_entry_index(subpath_list, entry)
+            start, end = self._own_line_range(subpath_list, index, source_lines)
+            deleted.update(range(start, end))
+
+        insert_at = self._pattern_insert_line(subpath_list, source_lines)
+        indent_line = source_lines[subpath_list.lc.data[0][0]]
+        indent = " " * (len(indent_line) - len(indent_line.lstrip()))
+        before = [line for number, line in enumerate(source_lines[:insert_at]) if number not in deleted]
+        after = [line for number, line in enumerate(source_lines[insert_at:], start=insert_at) if number not in deleted]
+        return _with_line_inserted(before, f"{indent}- {_pattern_scalar(pattern)}", after)
 
     def _write_atomically(self, content: str) -> None:
         """Replace the configuration file only after a complete staged write.

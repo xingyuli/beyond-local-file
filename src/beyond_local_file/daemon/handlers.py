@@ -7,17 +7,27 @@ from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
+from beyond_local_file.config import ConfigError, ConfigUpdater, flow_style_subpath_error
 from beyond_local_file.configuration_set import ConfigurationSet
 from beyond_local_file.contribution import pattern_overlap_error, pattern_supply_error
 from beyond_local_file.git_manager import GitExcludeManager
-from beyond_local_file.managed import managed_answer
+from beyond_local_file.managed import managed_answer, target_root
 from beyond_local_file.model.config import ConfigProject
 from beyond_local_file.operations.link_check import check
+from beyond_local_file.operations.pattern_add import (
+    PatternAddPlan,
+    PatternAddRefusal,
+    PatternAlreadyDeclared,
+    RefusalKind,
+    plan_pattern_add,
+)
 from beyond_local_file.operations.remove import RemoveOperation
 from beyond_local_file.operations.result import (
     CheckResult,
     CreateResult,
     FailedResult,
+    PatternAddOutcome,
+    PatternAddResult,
     RemoveResult,
     RestoreResult,
     to_ipc,
@@ -35,13 +45,19 @@ from beyond_local_file.project_processor import (
 
 from .catchup import record_baseline, record_item_baseline
 from .ingest import commit_reload
-from .ipc import ProgressCallback, Request, Response, format_status_line
+from .ipc import PatternAddPhase, ProgressCallback, Request, Response, format_status_line
 from .live import ApplyFacts, LiveSync
 from .log import log_duration, note_persist_ms
+from .pattern_add_facts import copies_made, excludes_added, view_replicas
 from .store import BaselineTrees, load_baseline, load_snapshot, save_baseline, save_snapshot
 
+_USAGE_EXIT_CODE = 2
+_ADD_TICK_REASON = "add"
+_PLAN_CHANGED = "Error: the plan changed while you were deciding. Run the command again."
+_MAPPING_FILE_CHANGED = "Error: the mapping file no longer matches the plan. Run the command again."
 
-def handle_request(
+
+def handle_request(  # noqa: PLR0911 -- one branch per op
     config_path: Path,
     request: Request,
     on_progress: ProgressCallback | None = None,
@@ -77,11 +93,238 @@ def handle_request(
         return _handle_remove(config_path, request, created, on_progress, previous_trees)
     if op == "reload":
         return _handle_reload(config_path, request)
+    if op == "pattern_add":
+        return _handle_pattern_add(config_path, request, created, on_progress, previous_trees)
     return to_ipc(FailedResult(1, (f"Error: unknown daemon operation {op!r}",)))
 
 
 def _handle_reload(config_path: Path, request: Request) -> Response:
     return to_ipc(commit_reload(config_path, confirmed=bool(request.get("confirmed"))))
+
+
+def _handle_pattern_add(
+    config_path: Path,
+    request: Request,
+    created: dict[str, LiveSync],
+    on_progress: ProgressCallback | None,
+    previous_trees: BaselineTrees | None,
+) -> Response:
+    """Plan a pattern add for the target project the request's ``path`` names, or commit it.
+
+    The plan phase writes nothing. The commit phase runs on the owning unit's thread and
+    judges the plan again before it writes.
+
+    Args:
+        config_path: Path to the loaded config file.
+        request: Shell request carrying the normalized absolute ``path``, the ``pattern`` as
+            typed, the ``phase`` (``plan`` or ``commit``) and, for a commit, ``confirmed_extras``.
+        created: Handler-scoped slot holding the unit's LiveSync.
+        on_progress: Optional callback for streamed status lines.
+        previous_trees: Baseline kept in memory by the caller, if any.
+
+    Returns:
+        A ``pattern_add`` envelope.
+    """
+    projects = load_snapshot(config_path)
+    if projects is None:
+        projects = ConfigurationSet(config_path).projects()
+    path = Path(str(request.get("path") or ""))
+    target = target_root(projects, path)
+    if target is None:
+        return to_ipc(_pattern_add_not_in_target(path))
+    outcome = plan_pattern_add(projects, target, str(request.get("pattern") or ""))
+    if isinstance(outcome, PatternAddRefusal):
+        return to_ipc(_pattern_add_refused(outcome))
+    if isinstance(outcome, PatternAddPlan):
+        if request.get("phase") == PatternAddPhase.COMMIT:
+            confirmed = frozenset(str(name) for name in request.get("confirmed_extras") or ())
+            result = _commit_pattern_add(config_path, created, projects, outcome, confirmed)
+            if result.outcome is PatternAddOutcome.APPLIED:
+                # The request's path is a directory, not an item: ask for every item document.
+                warning = _try_persist(config_path, {**request, "path": None}, created, on_progress, previous_trees)
+                result = result if warning is None else replace(result, errors=(warning,))
+            return to_ipc(result)
+        refused = _flow_style_refusal(config_path, projects, outcome)
+        if refused is not None:
+            return to_ipc(refused)
+    return to_ipc(_pattern_add_result(config_path, projects, outcome))
+
+
+def _owning_mapping_file(config_path: Path, project: ConfigProject) -> Path:
+    """Return the mapping yaml that defines *project*.
+
+    Args:
+        config_path: Path to the loaded config file.
+        project: Managed project that owns the mapping.
+
+    Returns:
+        The yaml file a splice must edit.
+    """
+    return ConfigurationSet(config_path).project_sources()[project.managed_project_path]
+
+
+def _flow_style_refusal(
+    config_path: Path, projects: dict[str, ConfigProject], plan: PatternAddPlan
+) -> PatternAddResult | None:
+    """Refuse a plan whose owning mapping lists its subpaths as a flow-style list.
+
+    Args:
+        config_path: Path to the loaded config file.
+        projects: Mappings the plan was judged on.
+        plan: The plan to check.
+
+    Returns:
+        A refused result with exit code 1, or ``None`` when the list can be spliced.
+    """
+    project = projects[plan.project_name]
+    updater = ConfigUpdater(_owning_mapping_file(config_path, project))
+    name = project.managed_project_name
+    if not updater.has_flow_style_subpath(name, plan.mapping_index):
+        return None
+    message = str(flow_style_subpath_error(name, plan.mapping_index))
+    return PatternAddResult(exit_code=1, outcome=PatternAddOutcome.REFUSED, errors=(message,))
+
+
+def _pattern_add_not_in_target(path: Path) -> PatternAddResult:
+    """Describe a request whose directory no mapping targets.
+
+    Args:
+        path: Directory the request named.
+
+    Returns:
+        A refused result with exit code 1.
+    """
+    message = f"Error: {path} is not inside a target project of any mapping."
+    return PatternAddResult(exit_code=1, outcome=PatternAddOutcome.REFUSED, errors=(message,))
+
+
+def _pattern_add_refused(refusal: PatternAddRefusal) -> PatternAddResult:
+    """Describe a refusal for the shell: a usage error for a malformed pattern, a plain failure otherwise.
+
+    Args:
+        refusal: What ``plan_pattern_add`` refused.
+
+    Returns:
+        A refused result carrying the message lines.
+    """
+    exit_code = _USAGE_EXIT_CODE if refusal.kind is RefusalKind.INVALID_PATTERN else 1
+    return PatternAddResult(
+        exit_code=exit_code, outcome=PatternAddOutcome.REFUSED, errors=tuple(refusal.message.splitlines())
+    )
+
+
+def _pattern_add_result(
+    config_path: Path, projects: dict[str, ConfigProject], outcome: PatternAddPlan | PatternAlreadyDeclared
+) -> PatternAddResult:
+    """Describe a plan, or an already declared pattern, for the shell.
+
+    Args:
+        config_path: Path to the loaded config file.
+        projects: Mappings the outcome was judged on.
+        outcome: What ``plan_pattern_add`` decided.
+
+    Returns:
+        The result with the owning project's identity filled in.
+    """
+    project = projects[outcome.project_name]
+    declared = PatternAddResult(
+        exit_code=0,
+        outcome=PatternAddOutcome.DECLARED,
+        project_name=project.managed_project_name,
+        config_path=str(_owning_mapping_file(config_path, project)),
+        targets=tuple(str(target) for target in project.mappings[outcome.mapping_index].targets),
+        pattern=outcome.pattern,
+    )
+    if isinstance(outcome, PatternAlreadyDeclared):
+        return declared
+    return replace(
+        declared,
+        outcome=PatternAddOutcome.PLAN,
+        consumed=outcome.consumed,
+        absent=outcome.absent,
+        extras=tuple((extra.name, tuple(str(root) for root in extra.found_on)) for extra in outcome.extras),
+    )
+
+
+def _commit_pattern_add(
+    config_path: Path,
+    created: dict[str, LiveSync],
+    projects: dict[str, ConfigProject],
+    plan: PatternAddPlan,
+    confirmed: frozenset[str],
+) -> PatternAddResult:
+    """Splice the owning mapping, hand the new mappings to the observer, and tick once.
+
+    Args:
+        config_path: Path to the loaded config file.
+        created: Handler-scoped slot holding the unit's LiveSync.
+        projects: Mappings the plan was just recomputed on.
+        plan: The plan just recomputed from the committed snapshot and the disks.
+        confirmed: Extra names the user confirmed against the plan shown earlier.
+
+    Returns:
+        An ``APPLIED`` result (not yet persisted), or a ``REFUSED`` one with nothing written.
+    """
+    observer = _require_live(created)
+    if isinstance(observer, FailedResult):
+        return PatternAddResult(exit_code=1, outcome=PatternAddOutcome.REFUSED, errors=observer.lines)
+    if {extra.name for extra in plan.extras} != confirmed:
+        return PatternAddResult(exit_code=1, outcome=PatternAddOutcome.REFUSED, errors=(_PLAN_CHANGED,))
+    refused = _splice_pattern(config_path, projects[plan.project_name], plan)
+    if refused is not None:
+        return refused
+    _replace_owning_project(config_path, observer, plan.project_name)
+    owner = projects[plan.project_name]
+    hub = owner.managed_project_path
+    targets = tuple(owner.mappings[plan.mapping_index].targets)
+    names = tuple(extra.name for extra in plan.extras)
+    before = view_replicas(hub, targets, names)
+    observer.tick(reason=_ADD_TICK_REASON)
+    after = view_replicas(hub, targets, names)
+    return replace(
+        _pattern_add_result(config_path, projects, plan),
+        outcome=PatternAddOutcome.APPLIED,
+        extras=(),
+        adopted=copies_made(before, after, targets, names),
+        git_excludes=excludes_added(before, after, targets, names),
+    )
+
+
+def _splice_pattern(config_path: Path, project: ConfigProject, plan: PatternAddPlan) -> PatternAddResult | None:
+    """Write the plan into the owning mapping yaml.
+
+    Args:
+        config_path: Path to the loaded config file.
+        project: Managed project that owns the mapping.
+        plan: The plan to write.
+
+    Returns:
+        A refused result when the yaml cannot take the plan, or ``None`` after the write.
+    """
+    updater = ConfigUpdater(_owning_mapping_file(config_path, project))
+    try:
+        written = updater.add_item_pattern(
+            project.managed_project_name, plan.mapping_index, plan.pattern, plan.consumed
+        )
+    except ConfigError as error:
+        return PatternAddResult(exit_code=1, outcome=PatternAddOutcome.REFUSED, errors=(str(error),))
+    if not written:
+        return PatternAddResult(exit_code=1, outcome=PatternAddOutcome.REFUSED, errors=(_MAPPING_FILE_CHANGED,))
+    return None
+
+
+def _replace_owning_project(config_path: Path, observer: LiveSync, project_name: str) -> None:
+    """Reload one managed project's mappings onto *observer* after a yaml splice.
+
+    Args:
+        config_path: Path to the loaded config file.
+        observer: Worker LiveSync.
+        project_name: Managed project whose mappings changed.
+    """
+    projects = ConfigurationSet(config_path).projects()
+    subset = {key: project for key, project in projects.items() if project.managed_project_name == project_name}
+    if subset:
+        observer.replace_projects(subset)
 
 
 def handle_managed(projects: dict[str, ConfigProject], request: Request) -> Response:

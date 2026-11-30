@@ -223,7 +223,7 @@ def managed_answer(projects: dict[str, ConfigProject], path: Path) -> dict[str, 
     Returns:
         The JSON-serialisable answer described by :data:`MANAGED_SCHEMA`.
     """
-    target = _nearest_ancestor_or_self(path, lambda candidate: bool(projects_targeting(projects, candidate)))
+    target = target_root(projects, path)
     contributors = projects_targeting(projects, target) if target is not None else []
     answer = ManagedAnswer(
         path=str(path),
@@ -233,6 +233,19 @@ def managed_answer(projects: dict[str, ConfigProject], path: Path) -> dict[str, 
         managed_projects=[_project_entry(project, target) for project in contributors if target is not None],
     )
     return asdict(answer)
+
+
+def target_root(projects: dict[str, ConfigProject], path: Path) -> Path | None:
+    """Return the target project that holds *path*: *path* or its nearest parent that a mapping targets.
+
+    Args:
+        projects: Committed mappings.
+        path: Normalized absolute directory.
+
+    Returns:
+        The nearest ancestor-or-self that some mapping targets, or ``None`` when there is none.
+    """
+    return _nearest_ancestor_or_self(path, lambda candidate: bool(projects_targeting(projects, candidate)))
 
 
 def _project_entry(project: ConfigProject, target: Path) -> ManagedProject:

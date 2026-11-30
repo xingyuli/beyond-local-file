@@ -11,7 +11,9 @@ from pathlib import Path
 from typing import TypeVar
 
 from beyond_local_file.contribution import contribution_owner, projects_targeting
+from beyond_local_file.managed import target_root
 from beyond_local_file.model.config import ConfigProject
+from beyond_local_file.operations.pattern_add import owning_project_names
 
 from .live import LiveSync
 from .log import log_scope
@@ -214,8 +216,24 @@ def route_worker_unit(request: dict[str, object], units: dict[str, WorkerUnit], 
     if isinstance(name, str) and name in units:
         return units[name]
     op = request.get("op")
-    if op not in {"create", "restore", "remove"}:
-        return None
+    if op == "pattern_add":
+        return _pattern_add_unit(request, units, config_path)
+    if op in {"create", "restore", "remove"}:
+        return _path_op_unit(request, units, config_path)
+    return None
+
+
+def _path_op_unit(request: dict[str, object], units: dict[str, WorkerUnit], config_path: Path) -> WorkerUnit | None:
+    """Return the unit that owns the path a create, restore, or remove names.
+
+    Args:
+        request: Daemon IPC request carrying ``cwd`` and ``path``.
+        units: Units keyed by managed project name.
+        config_path: Set identity path for the mapping snapshot.
+
+    Returns:
+        The contribution owner's unit, else the one project targeting ``cwd``, else None.
+    """
     cwd = Path(str(request.get("cwd") or "")).resolve()
     rel = str(request.get("path") or "")
     snapshot = load_snapshot(config_path) or {}
@@ -225,6 +243,29 @@ def route_worker_unit(request: dict[str, object], units: dict[str, WorkerUnit], 
     matches = projects_targeting(snapshot, cwd)
     if len(matches) == 1 and matches[0].managed_project_name in units:
         return units[matches[0].managed_project_name]
+    return None
+
+
+def _pattern_add_unit(request: dict[str, object], units: dict[str, WorkerUnit], config_path: Path) -> WorkerUnit | None:
+    """Return the unit of the one managed project whose entries a pattern add would consume.
+
+    Judged on the committed snapshot's entries alone: the accept thread never reads the disk.
+
+    Args:
+        request: Daemon IPC request carrying ``path`` and ``pattern``.
+        units: Units keyed by managed project name.
+        config_path: Set identity path for the mapping snapshot.
+
+    Returns:
+        That project's unit, or None when the path is in no target or zero or several projects qualify.
+    """
+    snapshot = load_snapshot(config_path) or {}
+    target = target_root(snapshot, Path(str(request.get("path") or "")))
+    if target is None:
+        return None
+    owners = owning_project_names(snapshot, target, str(request.get("pattern") or ""))
+    if len(owners) == 1 and owners[0] in units:
+        return units[owners[0]]
     return None
 
 

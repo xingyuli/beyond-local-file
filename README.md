@@ -236,7 +236,7 @@ project-c:
     - "*/GLOSSARY.md"
 ```
 
-See [Item patterns](docs/configuration-reference.md#item-patterns) for the rules and what is rejected.
+See [Item patterns](docs/configuration-reference.md#item-patterns) for the rules and what is rejected. When entries of one shape pile up, `blf pattern add "module-*/docs/adr"` replaces them with the pattern.
 
 **Multiple targets:** The `target` key accepts a string or list in all formats.
 
@@ -287,6 +287,7 @@ See [Configuration set](docs/cli-reference.md#configuration-set) in the CLI refe
 | `blf link check [PROJECT]` | Check copy projections and Git excludes |
 | `blf logs` | Show recent request, daemon, and idle work, then follow (Ctrl-C stops following, not the daemon) |
 | `blf managed [PATH]` | Report as JSON what is projected into PATH (default: current directory). `--schema` prints the output's JSON Schema |
+| `blf pattern add PATTERN [PATH]` | Replace the declared entries a pattern matches with that one [item pattern](docs/configuration-reference.md#item-patterns). `--dry-run` prints the plan only |
 | `blf debug notice` | Send one desktop notice so you can see whether this machine shows it |
 | `blf upgrade` | Upgrade to the latest version (auto-detects install method) |
 

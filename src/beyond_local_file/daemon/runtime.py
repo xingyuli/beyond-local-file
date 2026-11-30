@@ -26,6 +26,7 @@ from .catchup import catch_up_live, run_catch_up
 from .handlers import handle_managed, handle_request
 from .ingest import prepare_reload
 from .ipc import (
+    PatternAddPhase,
     ProgressCallback,
     Request,
     RequestTimes,
@@ -476,16 +477,13 @@ def _execute_unit_request(
         return to_ipc(FailedResult(1, ("Stopped",)))
     op = request.get("op")
     skip_notice = bool(request.get("tty"))
-    before = (
-        list_oos_and_held(unit.live.baseline, unit.live.projects)
-        if op in {"create", "restore", "remove", "reload"}
-        else None
-    )
+    mutating_shell = _is_mutating_shell(request)
+    before = list_oos_and_held(unit.live.baseline, unit.live.projects) if mutating_shell or op == "reload" else None
     if op in {"create", "restore", "remove"} and on_progress is not None:
         verbs = {"create": "Creating", "restore": "Restoring", "remove": "Removing"}
         item = str(request.get("path") or "").strip()
         on_progress(f"{verbs[str(op)]} … {item}".rstrip())
-    if op in {"create", "restore", "remove", "reload"}:
+    if mutating_shell or op == "reload":
         applied = unit.live.apply()
         if applied:
             save_baseline(
@@ -495,7 +493,6 @@ def _execute_unit_request(
                 changed_rels=applied,
                 mapping_names=unit.live.mapping_item_names(),
             )
-    mutating_shell = op in {"create", "restore", "remove"}
     response = handle_request(
         request_config,
         request,
@@ -518,6 +515,14 @@ def _execute_unit_request(
             skip=skip_notice,
         )
     return response
+
+
+def _is_mutating_shell(request: Request) -> bool:
+    """Return whether *request* changes the unit's mappings or items and so needs the unit's observer."""
+    op = request.get("op")
+    return op in {"create", "restore", "remove"} or (
+        op == "pattern_add" and request.get("phase") == PatternAddPhase.COMMIT
+    )
 
 
 def _claim_request_state() -> RequestLogState | None:

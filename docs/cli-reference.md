@@ -22,7 +22,7 @@ There is no `link sync`.
 
 | Group | Commands |
 |-------|----------|
-| **Run anywhere** | `daemon`, `link`, `logs`, `managed`, `debug`, `upgrade` |
+| **Run anywhere** | `daemon`, `link`, `logs`, `managed`, `pattern`, `debug`, `upgrade` |
 | **Run inside a target project** | `revlink`, `remove` |
 
 A **target-project command** takes a `PATH` that must be inside the current directory, which it treats as the target project. Every other command can be run from any directory. When neither `-c` nor `~/.blf/config` exists, the config set falls back to `config.yml` in the current directory.
@@ -339,6 +339,70 @@ A target path belongs to the managed project when it equals an item path, sits u
 ### Program name
 
 `blf` may run under another name on a machine that uses a development build. A caller that needs to run it, such as an agent skill, can use `$BLF_CMD` when set and `blf` otherwise. blf itself never reads `BLF_CMD`. See [Setting `BLF_CMD`](../README.md#setting-blf_cmd).
+
+---
+
+## `pattern add` — Replace Declared Entries with an Item Pattern
+
+Rewrite a mapping so one [item pattern](configuration-reference.md#item-patterns) replaces the literal subpath entries it matches. Use it when you started with explicit entries (`module-uc/docs/adr`, `module-device/docs/adr`) and now see one shape repeated. It needs a running daemon.
+
+### Syntax
+
+```bash
+blf pattern add [OPTIONS] PATTERN [PATH]
+```
+
+| Argument | Required | Description |
+|----------|----------|-------------|
+| `PATTERN` | Yes | The item pattern to declare, for example `"module-*/docs/adr"`. Quote it in the shell. |
+| `PATH` | No | An existing directory. Defaults to the current directory. The target project that holds it is the scope, as in [`blf managed`](#blf-managed--what-is-projected-here). |
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `--dry-run` | Flag | Off | Print the plan and write nothing. |
+
+### Behavior
+
+1. The consumed entries are the literal entries, on that target project, that the pattern matches at full depth. Exactly one mapping owns the pattern. When the matches sit in more than one mapping (of one managed project or of several), the command exits 1 and names them: narrow the pattern.
+2. Any other entry on the target that overlaps the pattern is rejected with a path both match, as at config load. No literal match is an error too: `pattern add` replaces declared entries, so a brand-new pattern is a manual edit followed by `blf daemon reload`.
+3. The plan lists the consumed entries, the entries that exist nowhere (listed as `absent everywhere, no longer declared`), and the **extras**: items the pattern matches on the managed project or any target of the mapping that are not declared today.
+4. When there are extras, the command asks `Apply? [y/N]`. Declining, or having no terminal, exits 1 and changes nothing. Without extras it applies at once.
+5. The daemon re-checks the plan when it applies. If an extra appeared while you were deciding, it refuses with `the plan changed while you were deciding` and changes nothing.
+6. It then rewrites the mapping file: the pattern goes after the last item pattern already in the list (first when there is none), the consumed lines are deleted, and no other entry moves. A trailing comment on a deleted line is dropped. A scalar `subpath` becomes a block list. A pattern that starts with `*` is written quoted. A flow-style list (`subpath: [a, b]`) is refused: rewrite it as a block list first.
+7. The confirmed extras are adopted before the command returns, and the result lists them with their git exclude entries.
+
+After a pattern add, [`revlink restore` and `remove`](#remove--permanently-remove-a-managed-item) are rejected for the consumed items, because only the pattern supplies them. `link check` no longer reports a consumed entry that existed nowhere.
+
+### Example
+
+```
+$ blf pattern add "module-*/docs/adr"
+docs-hub  (config.yml, mapping → /Users/me/work/app, /Users/me/work/app-fork)
+
+Replace 3 entries with module-*/docs/adr:
+  module-uc/docs/adr
+  module-device/docs/adr
+  module-old/docs/adr   absent everywhere, no longer declared
+
+The pattern also matches 1 item that is not declared today. It will be adopted:
+  module-new/docs/adr   on /Users/me/work/app-fork
+
+Apply? [y/N]: y
+
+Added module-*/docs/adr to /Users/me/mappings/config.yml, replacing 3 entries
+Adopted module-new/docs/adr: copied to the hub, fanned out to 1 target
+git exclude +module-new/docs/adr on 2 targets
+```
+
+A pattern that is already declared prints `module-*/docs/adr is already declared in docs-hub, nothing to add.` and exits 0.
+
+### Exit status
+
+| Code | Meaning |
+|------|---------|
+| 0 | Applied, a dry run, or the pattern was already declared. |
+| 1 | Refused: daemon down, no matching entry, matches in several mappings, overlap, flow-style list, declined, no terminal with extras, or the plan changed. |
+| 2 | `PATTERN` is not an item pattern (no `*`, or a rejected form such as `**`). |
 
 ---
 

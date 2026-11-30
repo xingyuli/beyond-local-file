@@ -192,6 +192,10 @@ _Avoid_: Glob, wildcard path, regex, recursive pattern
 The items each item pattern last matched, kept per managed project in ``pattern-matches.yml`` in the set run directory. It is a derived index: the baseline rows and the disks win when they disagree. A reload that removes or narrows a pattern lists its removals from it.
 _Avoid_: Pattern map, pattern index, pattern snapshot
 
+**Pattern add**:
+Declare an item pattern in the one mapping that owns the literal entries it matches, replacing those entries. The items the mapping projects stay the same, plus any item the pattern newly matches on a replica, which the user confirms and the daemon adopts. A pattern that matches no declared literal is not a pattern add.
+_Avoid_: Collapse, convert, generalize, merge
+
 **Sync status**:
 Whether a managed item and its projection match **right now** (live hashes). Match is in-sync. Mismatch is labeled from the baseline when one exists (managed-changed, target-changed, both-changed). There is no ``sync-state.yml`` and no manually-synced book from ``link sync``.
 _Avoid_: Diff, state, status, sync-state

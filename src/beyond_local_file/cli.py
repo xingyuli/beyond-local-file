@@ -17,7 +17,8 @@ from . import __version__
 from .completion import complete_project_names
 from .configuration_set import ConfigError, ConfigurationSet, configuration_set_for_shell
 from .contribution import contribution_owner, pattern_overlap_error, projects_targeting
-from .daemon.client import call_daemon, call_managed, shell_wants_screen
+from .daemon.client import call_daemon, call_managed, call_pattern_add, shell_wants_screen
+from .daemon.ipc import PatternAddPhase
 from .daemon.screen import ScreenSkip, hub_choice_question
 from .managed import MANAGED_SCHEMA
 from .operations.daemon import (
@@ -51,7 +52,7 @@ _RUN_IN_TARGET_PROJECT = "Run inside a target project"
 # Root ``--help`` sections, in display order. A command missing here still
 # appears, under a trailing "Other commands" section, so it is never hidden.
 _COMMAND_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    (_RUN_ANYWHERE, ("daemon", "link", "logs", "managed", "debug", "upgrade")),
+    (_RUN_ANYWHERE, ("daemon", "link", "logs", "managed", "pattern", "debug", "upgrade")),
     (_RUN_IN_TARGET_PROJECT, ("revlink", "remove")),
 )
 
@@ -226,14 +227,42 @@ def managed(ctx, path, show_schema):
             raise click.UsageError("--schema describes the output format and cannot be used with PATH.")
         click.echo(json.dumps(MANAGED_SCHEMA, indent=2))
         ctx.exit(0)
-    cwd = Path.cwd()
-    directory = Path(os.path.normpath(cwd / path)) if path else cwd
+    directory = _directory_argument(path)
     with redirect_stdout(sys.stderr):  # resolution errors must not reach stdout, which is only the JSON answer
         loaded = configuration_set_for_shell(ctx.obj["config"])
     if loaded is None:
         ctx.exit(1)
         return
     ctx.exit(call_managed(loaded.identity, directory))
+
+
+@cli.group("pattern", short_help="Declare item patterns in a mapping.")
+def pattern_group():
+    """Declare item patterns in a mapping."""
+
+
+@pattern_group.command("add")
+@click.argument("pattern")
+@click.argument("path", required=False, type=click.Path(exists=True, file_okay=False))
+@click.option("--dry-run", is_flag=True, help="Print the plan and write nothing.")
+@click.pass_context
+def pattern_add(ctx, pattern, path, dry_run):
+    """Replace the literal entries that PATTERN matches with PATTERN itself.
+
+    PATH is a directory and defaults to the current directory. The target
+    project that holds it is the scope. Asks the running daemon.
+    """
+    loaded = configuration_set_for_shell(ctx.obj["config"])
+    if loaded is None:
+        ctx.exit(1)
+        return
+    request = {
+        "op": "pattern_add",
+        "phase": PatternAddPhase.PLAN,
+        "path": str(_directory_argument(path)),
+        "pattern": pattern,
+    }
+    ctx.exit(call_pattern_add(loaded.identity, request, dry_run=dry_run, can_prompt=_stdin_can_prompt))
 
 
 @cli.command("logs")
@@ -471,6 +500,12 @@ def _stdin_can_prompt() -> bool:
     except OSError:
         return False
     return bool(chunk)
+
+
+def _directory_argument(path: str | None) -> Path:
+    """Return the absolute directory a ``PATH`` argument names, the current directory when omitted."""
+    cwd = Path.cwd()
+    return Path(os.path.normpath(cwd / path)) if path else cwd
 
 
 def _cwd_containing(ctx: click.Context, path: str, *, resolve_source: bool = False) -> Path:

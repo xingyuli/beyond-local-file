@@ -10,6 +10,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 from threading import Event, Lock
 from typing import Any, Literal
@@ -23,6 +24,14 @@ from .log import (
     worker_print,
 )
 from .process import port_path
+
+
+class PatternAddPhase(StrEnum):
+    """Which half of a pattern add a request asks for: the read-only plan, or the commit."""
+
+    PLAN = "plan"
+    COMMIT = "commit"
+
 
 type Request = dict[str, Any]
 type Response = dict[str, Any]
