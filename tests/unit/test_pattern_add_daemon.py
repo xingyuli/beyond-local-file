@@ -7,8 +7,11 @@ from pathlib import Path
 
 import pytest
 
+from beyond_local_file.blfrc import runtime_home
 from beyond_local_file.configuration_set import ConfigurationSet
+from beyond_local_file.daemon.catchup import run_catch_up
 from beyond_local_file.daemon.handlers import handle_request
+from beyond_local_file.daemon.live import LiveSync
 from beyond_local_file.daemon.store import save_snapshot
 from beyond_local_file.daemon.workers import WorkerUnit, build_worker_units, route_worker_unit
 from beyond_local_file.operations.result import PatternAddOutcome, PatternAddResult, from_ipc
@@ -274,6 +277,70 @@ def test_the_shell_rebuilds_the_result_from_the_envelope(tmp_path: Path) -> None
         absent=(_DEVICE,),
         extras=(("module-new/docs/adr", (str(fork),)),),
     )
+
+
+def _path_keyed_docs(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """A global set whose `docs-hub` project is stored under its managed path.
+
+    A second mapping file is what makes the configuration set key projects by path.
+    The second project targets a different directory, so it does not own the pattern.
+
+    Returns:
+        The global pointer, the target project, and the mapping file that declares `docs-hub`.
+    """
+    app = tmp_path / "app"
+    mapping_dir = tmp_path / "mappings" / "docs"
+    for root in (mapping_dir / "docs-hub", app):
+        for entry in (_UC, _DEVICE, _VSCODE):
+            _write(root / entry / "note.md")
+    docs_mapping = mapping_dir / "config.yml"
+    docs_mapping.write_text(
+        f"docs-hub:\n  - target: {app}\n    subpath:\n      - {_UC}\n      - {_DEVICE}\n      - {_VSCODE}\n"
+    )
+    other_mapping = tmp_path / "mappings" / "other" / "config.yml"
+    other_mapping.parent.mkdir(parents=True)
+    other_mapping.write_text(f"other-files: {tmp_path / 'other-app'}\n")
+    pointer = runtime_home() / "config"
+    pointer.parent.mkdir(parents=True, exist_ok=True)
+    pointer.write_text(f"config_file:\n  - {docs_mapping}\n  - {other_mapping}\n")
+    projects = ConfigurationSet(pointer).projects()
+    assert "docs-hub" not in projects
+    assert any(project.managed_project_name == "docs-hub" for project in projects.values())
+    save_snapshot(pointer, projects)
+    return pointer, app, docs_mapping
+
+
+def test_a_plan_names_the_owner_when_projects_are_keyed_by_managed_path(tmp_path: Path) -> None:
+    """A combined configuration set keys a project by its path. A matching pattern still plans."""
+    pointer, app, docs_mapping = _path_keyed_docs(tmp_path)
+
+    response = handle_request(pointer, _plan_request(app))
+
+    assert response["exit_code"] == 0, response
+    assert response["outcome"] == "plan"
+    assert response["project_name"] == "docs-hub"
+    assert response["config_path"] == str(docs_mapping.resolve())
+    assert response["consumed"] == [_UC, _DEVICE]
+    assert response["extras"] == []
+
+
+def test_a_commit_rewrites_the_mapping_when_projects_are_keyed_by_managed_path(tmp_path: Path) -> None:
+    """The same path-keyed projects still let a commit replace the consumed literals."""
+    pointer, app, docs_mapping = _path_keyed_docs(tmp_path)
+    projects = ConfigurationSet(pointer).projects()
+    live = LiveSync(projects, run_catch_up(projects, tmp_path, None))
+
+    response = handle_request(
+        pointer,
+        {"op": "pattern_add", "phase": "commit", "path": str(app), "pattern": _PATTERN, "confirmed_extras": []},
+        live=live,
+    )
+
+    assert response["exit_code"] == 0, response
+    assert response["outcome"] == "applied"
+    assert response["project_name"] == "docs-hub"
+    assert f"      - {_PATTERN}\n" in docs_mapping.read_text()
+    assert _UC not in docs_mapping.read_text()
 
 
 def test_a_flow_style_subpath_list_is_refused_in_the_plan_before_any_prompt(tmp_path: Path) -> None:

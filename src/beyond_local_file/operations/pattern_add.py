@@ -93,6 +93,31 @@ class PatternAddPlan:
     extras: tuple[PatternExtra, ...] = ()
 
 
+def project_named(projects: dict[str, ConfigProject], name: str) -> ConfigProject:
+    """Return the managed project *name* names.
+
+    A singleton mapping file keys *projects* by project name. A configuration set
+    that combines mapping files keys it by the managed-project path, and so does
+    the mapping snapshot saved from that set. The name on a plan is
+    ``managed_project_name``, so it is not a dict key.
+
+    Args:
+        projects: Loaded configuration projects.
+        name: Managed project name, for example ``docs-hub``.
+
+    Returns:
+        The first project in *projects* with that name. A repeated name keeps the
+        first, which is the one ``projects_targeting`` keeps.
+
+    Raises:
+        KeyError: When no project has that name. The missing name is the key.
+    """
+    for project in projects.values():
+        if project.managed_project_name == name:
+            return project
+    raise KeyError(name)
+
+
 def plan_pattern_add(
     projects: dict[str, ConfigProject], target: Path, pattern: str
 ) -> PatternAddPlan | PatternAlreadyDeclared | PatternAddRefusal:
@@ -124,7 +149,7 @@ def plan_pattern_add(
     overlap = _overlap_refusal(projects, target, owner, pattern)
     if overlap is not None:
         return overlap
-    project = projects[owner.project_name]
+    project = project_named(projects, owner.project_name)
     roots = _replica_roots(project, project.mappings[owner.mapping_index])
     return PatternAddPlan(
         owner.project_name,

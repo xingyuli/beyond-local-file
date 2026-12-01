@@ -20,6 +20,7 @@ from beyond_local_file.operations.pattern_add import (
     PatternAlreadyDeclared,
     RefusalKind,
     plan_pattern_add,
+    project_named,
 )
 from beyond_local_file.operations.remove import RemoveOperation
 from beyond_local_file.operations.result import (
@@ -176,7 +177,7 @@ def _flow_style_refusal(
     Returns:
         A refused result with exit code 1, or ``None`` when the list can be spliced.
     """
-    project = projects[plan.project_name]
+    project = project_named(projects, plan.project_name)
     updater = ConfigUpdater(_owning_mapping_file(config_path, project))
     name = project.managed_project_name
     if not updater.has_flow_style_subpath(name, plan.mapping_index):
@@ -226,7 +227,7 @@ def _pattern_add_result(
     Returns:
         The result with the owning project's identity filled in.
     """
-    project = projects[outcome.project_name]
+    project = project_named(projects, outcome.project_name)
     declared = PatternAddResult(
         exit_code=0,
         outcome=PatternAddOutcome.DECLARED,
@@ -270,11 +271,11 @@ def _commit_pattern_add(
         return PatternAddResult(exit_code=1, outcome=PatternAddOutcome.REFUSED, errors=observer.lines)
     if {extra.name for extra in plan.extras} != confirmed:
         return PatternAddResult(exit_code=1, outcome=PatternAddOutcome.REFUSED, errors=(_PLAN_CHANGED,))
-    refused = _splice_pattern(config_path, projects[plan.project_name], plan)
+    owner = project_named(projects, plan.project_name)
+    refused = _splice_pattern(config_path, owner, plan)
     if refused is not None:
         return refused
     _replace_owning_project(config_path, observer, plan.project_name)
-    owner = projects[plan.project_name]
     hub = owner.managed_project_path
     targets = tuple(owner.mappings[plan.mapping_index].targets)
     names = tuple(extra.name for extra in plan.extras)
