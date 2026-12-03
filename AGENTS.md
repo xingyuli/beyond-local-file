@@ -10,4 +10,4 @@ Single-context layout — one `GLOSSARY.md` at the repo root with ADRs under `do
 
 ### Local files
 
-A path missing from `git status`, or a commit the user asked for, may be a beyond-local-file projection. See `docs/agents/blf.md`.
+Confirm a path is absent in `docs/agents/blf.md`. Git leaving a path out is not that confirmation. A commit of a projection follows that same file.

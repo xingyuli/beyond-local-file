@@ -20,6 +20,18 @@ The top-level `managed` flag answers a project-level question: does beyond-local
 
 When `managed` is false, nothing here is projected. Stop.
 
+## Confirming a path is absent
+
+Use this section when you are about to call a path absent, or to create a path you did not find.
+
+Run `PROGRAM managed` once and match each such path against `managed_projects[].items` and `item_patterns`, by the rules above.
+
+- A match means the path is present. Open the working-tree file and edit it. The item is listed in `.git/info/exclude`, so git omits it.
+- A match whose working-tree file is not on disk: read the hub file named in the managed answer, then create the working-tree file from it.
+- No match means the path is absent. It is a normal file in this repo.
+
+When `managed` is false, nothing here is projected, so the path is absent.
+
 ## Commits
 
 Suggesting a commit message includes two subjects: one for this repo, and one for the hub. List the hub paths beside the hub subject. Stop there. Neither repo is committed while implementing.

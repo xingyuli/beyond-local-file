@@ -12,7 +12,7 @@ This repo uses a **single-context** layout.
 
 Catch-up, reload, or start: read ADR 0010, 0028, 0030, 0031, and 0036. Reload catch-up runs in `daemon/runtime.py` `_catch_up_unit`. Start catch-up loads the baseline `daemon/ingest.py` `prune_removed_replicas` already saved, then `run_catch_up`.
 
-If `GLOSSARY.md` or `docs/adr/` is absent, proceed silently. The `/domain-modeling` skill creates them lazily when a term or decision is actually resolved.
+When `docs/agents/blf.md` exists, confirm `GLOSSARY.md`, `GLOSSARY-MAP.md`, or a file under `docs/adr/` is absent there before you treat it as absent. If any of these files don't exist, proceed silently. The `/domain-modeling` skill creates them lazily when a term or decision is actually resolved.
 
 ## File structure
 
