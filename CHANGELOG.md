@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.0] - 2026-12-27
+
+### Added
+
+- **Sync matching paths with item patterns** — Put a pattern such as `module-*/docs/adr` in a mapping's `subpath` list. Each `*` matches one or more characters within a single path segment. The daemon picks up new matches from the hub or any target without a reload and syncs them across the mapping. If entries overlap, the error shows an example path where they overlap. To stop projecting an item supplied by a pattern, delete it from the hub or a target, or edit the pattern.
+- **Convert literal entries with `blf pattern add`** — Run `blf pattern add 'module-*/docs/adr' [PATH]` with the daemon running to replace matching literal entries in a mapping. Use `--dry-run` to preview the change. The command asks for confirmation when the pattern would adopt additional items and syncs confirmed additions before it returns.
+
+### Changed
+
+- **See patterns in CLI output** — `blf managed` reports each declared `pattern` and its absolute `hub_pattern` in `item_patterns`. `blf link check --format verbose` labels matching items with their pattern. The daemon warns at start or reload when a pattern has no matches. When a pattern is narrowed or removed, `blf daemon reload` labels the affected items in its removal plan.
+- **Set up `blf` for agent skills** — The installation guide shows how to put a `blf` executable on `PATH` for non-interactive shells, set `BLF_CMD` when needed, and start the daemon before running `setup-matt-pocock-skills` from the `xingyuli/skills` fork.
+
+### Fixed
+
+- **Fresh catch-up adopts declared items that exist only on a target** — When the daemon starts without a baseline, it copies the target's item to the hub and fans it out to the other targets. Later edits sync from that starting point.
+
+[0.11.0]: https://github.com/xingyuli/beyond-local-file/releases/tag/v0.11.0
+
 ## [0.10.0] - 2026-11-20
 
 ### Added
